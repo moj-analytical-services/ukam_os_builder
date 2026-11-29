@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import logging
 import os
+import struct
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import zipfile
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -29,10 +34,18 @@ def _should_skip_ngd_download(filename: str, settings: object) -> bool:
     source_type = getattr(getattr(settings, "source", None), "type", "")
     if source_type != "ngd":
         return False
-    return ngd_file_matches_excluded_stem(
+    if ngd_file_matches_excluded_stem(
         filename,
         get_configured_ngd_excluded_stems(settings),
-    )
+    ):
+        return True
+    os_downloads = getattr(settings, "os_downloads", None)
+    if getattr(os_downloads, "skip_non_canonical_ngd", False) and filename.lower().endswith(".zip"):
+        from ukam_os_builder.data_sources.ngd.to_flatfile import FEATURE_TYPE_BY_STEM
+
+        if Path(filename).stem.lower() not in FEATURE_TYPE_BY_STEM:
+            return True
+    return False
 
 
 DEFAULT_CHUNK_SIZE = 1024 * 1024 * 20  # 20 MiB
@@ -425,6 +438,355 @@ def _use_existing_archives_or_raise(
     ) from original_exc
 
 
+_ZIP_LOCAL_HEADER = struct.Struct("<26xHH")
+_GZIP_HEADER = bytes.fromhex("1f8b08000000000000ff")
+NGD_MEMBER_GZ_SUFFIX = ".ngd_member.gz"
+
+
+def _resolve_redirect_url(url: str, timeout: tuple[int, int]) -> str:
+    """Resolve the OS Data Hub 302 redirect once so parallel Range requests hit storage directly."""
+    try:
+        with (
+            requests.Session() as session,
+            session.get(
+                url,
+                headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+                allow_redirects=False,
+                stream=True,
+                timeout=timeout,
+            ) as resp,
+        ):
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("Location")
+                if location:
+                    return location
+    except requests.exceptions.RequestException:
+        pass
+    return url
+
+
+def _allocate_parts_proportionally(sizes: list[int], total_budget: int) -> list[int]:
+    """Distribute a global HTTP range budget across items proportionally to byte size."""
+    n = len(sizes)
+    if n == 0:
+        return []
+    budget = max(n, total_budget)
+    total_size = sum(max(1, s) for s in sizes)
+    raw = [max(1, int(round(budget * max(1, s) / total_size))) for s in sizes]
+    while sum(raw) > budget:
+        idx = max(range(n), key=lambda i: raw[i])
+        if raw[idx] <= 1:
+            break
+        raw[idx] -= 1
+    while sum(raw) < budget:
+        idx = max(range(n), key=lambda i: sizes[i] / raw[i])
+        raw[idx] += 1
+    return raw
+
+
+class _RemoteRangeFile(io.RawIOBase):
+    """Minimal seekable HTTP Range reader for parsing remote ZIP Central Directories."""
+
+    def __init__(
+        self,
+        url: str,
+        size: int,
+        session: requests.Session,
+        timeout: tuple[int, int],
+        tail_cache_bytes: int = 131_072,
+    ) -> None:
+        self._url = url
+        self._size = size
+        self._session = session
+        self._timeout = timeout
+        self._pos = 0
+        self._tail_start = max(0, size - tail_cache_bytes)
+        self._tail_data: bytes | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self._size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        self._pos = max(0, min(self._size, new_pos))
+        return self._pos
+
+    def _fetch_range(self, start: int, end: int) -> bytes:
+        headers = {"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+        with self._session.get(self._url, headers=headers, timeout=self._timeout) as resp:
+            if resp.status_code == 200:
+                raise _RangesUnsupported
+            if resp.status_code != 206:
+                raise ValueError(
+                    f"Unexpected HTTP {resp.status_code} for remote ZIP range {start}-{end}"
+                )
+            return resp.content
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self._size or size == 0:
+            return b""
+        end = self._size - 1 if size < 0 else min(self._size - 1, self._pos + size - 1)
+        if self._pos >= self._tail_start:
+            if self._tail_data is None:
+                self._tail_data = self._fetch_range(self._tail_start, self._size - 1)
+            rel_s = self._pos - self._tail_start
+            rel_e = end - self._tail_start + 1
+            data = self._tail_data[rel_s:rel_e]
+        else:
+            data = self._fetch_range(self._pos, end)
+        self._pos += len(data)
+        return data
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def _download_range_to_offset(
+    url: str,
+    part_path: Path,
+    src_start: int,
+    src_end: int,
+    dst_offset: int,
+    total_size: int,
+    timeout: tuple[int, int],
+    stop: Event,
+    *,
+    refresh_url: Callable[[], str] | None = None,
+) -> None:
+    """Download [src_start, src_end] into part_path at dst_offset, refreshing signed URLs on 401/403."""
+    offset = src_start
+    active_url = url
+    with requests.Session() as session, part_path.open("r+b") as output:
+        output.seek(dst_offset)
+        for attempt in range(RANGE_ATTEMPTS):
+            if stop.is_set():
+                return
+            try:
+                headers = {"Range": f"bytes={offset}-{src_end}", "Accept-Encoding": "identity"}
+                with session.get(
+                    active_url, headers=headers, stream=True, timeout=timeout
+                ) as response:
+                    status = response.status_code
+                    if status == 200:
+                        raise _RangesUnsupported
+                    if status in {401, 403} and refresh_url is not None:
+                        active_url = refresh_url()
+                        raise _RetryableRangeError(f"HTTP {status} (refreshed redirect URL)")
+                    if status in {429, 500, 502, 503, 504}:
+                        raise _RetryableRangeError(f"HTTP {status}")
+                    if status != 206:
+                        raise ValueError(f"Unexpected HTTP {status} for range {offset}-{src_end}")
+                    content_range = response.headers.get("Content-Range", "")
+                    if content_range.strip() != f"bytes {offset}-{src_end}/{total_size}":
+                        raise ValueError(f"Unexpected Content-Range for bytes {offset}-{src_end}")
+                    encoding = response.headers.get("Content-Encoding", "identity")
+                    if encoding.lower() != "identity":
+                        raise ValueError(
+                            f"Unexpected Content-Encoding for bytes {offset}-{src_end}"
+                        )
+                    for chunk in response.iter_content(chunk_size=RANGE_READ_SIZE):
+                        if stop.is_set():
+                            return
+                        if len(chunk) > src_end + 1 - offset:
+                            raise ValueError(f"Response exceeded range {src_start}-{src_end}")
+                        output.write(chunk)
+                        offset += len(chunk)
+                if offset == src_end + 1:
+                    return
+                raise _RetryableRangeError("incomplete response body")
+            except (requests.exceptions.RequestException, _RetryableRangeError) as exc:
+                if offset == src_end + 1:
+                    return
+                if attempt == RANGE_ATTEMPTS - 1:
+                    reason = (
+                        str(exc) if isinstance(exc, _RetryableRangeError) else type(exc).__name__
+                    )
+                    raise OSError(
+                        f"Download failed for bytes {offset}-{src_end}: {reason}"
+                    ) from None
+                output.seek(dst_offset + (offset - src_start))
+                if stop.wait(2**attempt):
+                    return
+
+
+def _verify_and_publish_zip(part_path: Path, dest_path: Path, expected_md5: str) -> None:
+    try:
+        actual_md5 = _calculate_md5(part_path)
+        if actual_md5 != expected_md5:
+            raise ValueError(
+                f"MD5 mismatch for {dest_path.name}: expected {expected_md5}, got {actual_md5}"
+            )
+        part_path.replace(dest_path)
+        logger.info("Verified and published: %s", dest_path.name)
+    finally:
+        part_path.unlink(missing_ok=True)
+
+
+def _download_selective_ngd_members(
+    zip_items: list[DownloadItem],
+    downloads_dir: Path,
+    api_key: str,
+    settings: Any,
+    *,
+    parts_budget: int,
+    timeout: tuple[int, int],
+    force: bool,
+) -> list[Path]:
+    """Inspect remote ZIP Central Directories via HTTP Range and download only canonical CSV members."""
+    from ukam_os_builder.data_sources.ngd.to_flatfile import FEATURE_TYPE_BY_STEM
+
+    excluded_stems = get_configured_ngd_excluded_stems(settings)
+
+    def inspect_zip(
+        item: DownloadItem,
+    ) -> list[tuple[DownloadItem, str, str, zipfile.ZipInfo, int]]:
+        api_url = _add_key_param(item.url, api_key)
+        resolved_url = _resolve_redirect_url(api_url, timeout)
+        with requests.Session() as sess:
+            remote = _RemoteRangeFile(resolved_url, item.size, sess, timeout)
+            with zipfile.ZipFile(remote) as zf:
+                selected = []
+                for info in zf.infolist():
+                    if info.filename.endswith("/") or not info.filename.lower().endswith(".csv"):
+                        continue
+                    stem = Path(info.filename).stem.lower()
+                    if stem not in FEATURE_TYPE_BY_STEM:
+                        continue
+                    if ngd_file_matches_excluded_stem(info.filename, excluded_stems):
+                        continue
+                    if info.compress_type != zipfile.ZIP_DEFLATED:
+                        raise _RangesUnsupported
+                    remote.seek(info.header_offset)
+                    lh = remote.read(_ZIP_LOCAL_HEADER.size)
+                    if len(lh) != _ZIP_LOCAL_HEADER.size:
+                        raise zipfile.BadZipFile(f"Short local header for {info.filename}")
+                    nlen, elen = _ZIP_LOCAL_HEADER.unpack(lh)
+                    data_offset = info.header_offset + _ZIP_LOCAL_HEADER.size + nlen + elen
+                    selected.append((item, api_url, resolved_url, info, data_offset))
+                return selected
+
+    targets: list[tuple[DownloadItem, str, str, zipfile.ZipInfo, int]] = []
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(zip_items)))) as inspector:
+        futs = [inspector.submit(inspect_zip, item) for item in zip_items]
+        for fut in as_completed(futs):
+            targets.extend(fut.result())
+
+    if not targets:
+        raise ValueError("Selective remote-ZIP inspection found no eligible NGD CSV members")
+
+    targets.sort(key=lambda t: t[3].compress_size, reverse=True)
+    total_comp = sum(t[3].compress_size for t in targets)
+    total_zip_bytes = sum(it.size for it in zip_items)
+    logger.info(
+        "Selective remote-ZIP download: %d canonical CSV member(s), %s compressed "
+        "(skipping %s of unused ZIP data)",
+        len(targets),
+        format_size(total_comp),
+        format_size(max(0, total_zip_bytes - total_comp)),
+    )
+
+    alloc = _allocate_parts_proportionally([t[3].compress_size for t in targets], parts_budget)
+    stop = Event()
+    part_files: list[tuple[Path, Path, Path, dict[str, Any]]] = []
+    range_tasks: list[tuple[str, str, Path, int, int, int, int]] = []
+
+    try:
+        for (item, api_url, resolved_url, info, data_offset), n_parts in zip(
+            targets, alloc, strict=True
+        ):
+            stem = Path(info.filename).stem
+            dest_gz = downloads_dir / f"{stem}{NGD_MEMBER_GZ_SUFFIX}"
+            meta_path = downloads_dir / f"{stem}{NGD_MEMBER_GZ_SUFFIX}.meta.json"
+            if dest_gz.exists() and meta_path.exists() and not force:
+                continue
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{dest_gz.name}.", suffix=".part", dir=downloads_dir
+            )
+            part_path = Path(tmp_name)
+            framed_size = len(_GZIP_HEADER) + info.compress_size + 8
+            with os.fdopen(fd, "wb") as f:
+                f.truncate(framed_size)
+                f.seek(0)
+                f.write(_GZIP_HEADER)
+                f.seek(len(_GZIP_HEADER) + info.compress_size)
+                f.write(struct.pack("<II", info.CRC, info.file_size & 0xFFFF_FFFF))
+            meta = {
+                "archive": item.filename,
+                "member": info.filename,
+                "compress_size": info.compress_size,
+                "file_size": info.file_size,
+                "crc": info.CRC,
+            }
+            part_files.append((part_path, dest_gz, meta_path, meta))
+            csize = info.compress_size
+            actual_parts = min(n_parts, max(1, csize))
+            for idx in range(actual_parts):
+                rel_s = idx * csize // actual_parts
+                rel_e = (idx + 1) * csize // actual_parts - 1
+                range_tasks.append(
+                    (
+                        api_url,
+                        resolved_url,
+                        part_path,
+                        data_offset + rel_s,
+                        data_offset + rel_e,
+                        len(_GZIP_HEADER) + rel_s,
+                        item.size,
+                    )
+                )
+
+        if range_tasks:
+            with ThreadPoolExecutor(
+                max_workers=max(1, min(parts_budget, len(range_tasks)))
+            ) as pool:
+                try:
+                    futs = [
+                        pool.submit(
+                            _download_range_to_offset,
+                            resolved_url,
+                            part_path,
+                            s,
+                            e,
+                            dst_off,
+                            total_size,
+                            timeout,
+                            stop,
+                            refresh_url=(lambda u=api_url: _resolve_redirect_url(u, timeout)),
+                        )
+                        for api_url, resolved_url, part_path, s, e, dst_off, total_size in range_tasks
+                    ]
+                    for fut in as_completed(futs):
+                        fut.result()
+                finally:
+                    stop.set()
+
+        outputs: list[Path] = []
+        for part_path, dest_gz, meta_path, meta in part_files:
+            part_path.replace(dest_gz)
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            outputs.append(dest_gz)
+        return outputs
+    finally:
+        for part_path, _, _, _ in part_files:
+            part_path.unlink(missing_ok=True)
+
+
 def run_download_step(
     settings: Any,
     force: bool = False,
@@ -474,19 +836,207 @@ def run_download_step(
         DEFAULT_READ_TIMEOUT_SECONDS,
     )
     parts = getattr(settings.os_downloads, "download_parts", DEFAULT_DOWNLOAD_PARTS)
+    selective = bool(getattr(settings.os_downloads, "selective_zip_members", False))
+    concurrent_files = int(getattr(settings.os_downloads, "concurrent_files", 1))
+    verify_in_background = bool(getattr(settings.os_downloads, "verify_in_background", False))
+    timeout = (connect_timeout, read_timeout)
+
+    eligible_items: list[DownloadItem] = []
+    for item in items:
+        if not item.url:
+            logger.warning("No URL for %s, skipping", item.filename)
+            continue
+        if _should_skip_ngd_download(item.filename, settings):
+            logger.info("Skipping excluded NGD file: %s", item.filename)
+            continue
+        eligible_items.append(item)
+
+    downloaded: list[Path] = []
+    zip_items = [it for it in eligible_items if it.filename.lower().endswith(".zip")]
+    other_items = [it for it in eligible_items if not it.filename.lower().endswith(".zip")]
+
+    if (
+        selective
+        and getattr(getattr(settings, "source", None), "type", "").lower() == "ngd"
+        and zip_items
+    ):
+        try:
+            member_files = _download_selective_ngd_members(
+                zip_items,
+                downloads_dir,
+                api_key,
+                settings,
+                parts_budget=max(parts, 1),
+                timeout=timeout,
+                force=force,
+            )
+            downloaded.extend(member_files)
+            if other_items:
+                with ThreadPoolExecutor(max_workers=min(8, len(other_items))) as small_pool:
+
+                    def dl_small(it: DownloadItem) -> Path | None:
+                        dest = downloads_dir / it.filename
+                        ok = download_file(
+                            url=it.url,
+                            dest_path=dest,
+                            api_key=api_key,
+                            expected_md5=it.md5,
+                            force=force,
+                            connect_timeout_seconds=connect_timeout,
+                            read_timeout_seconds=read_timeout,
+                            expected_size=it.size,
+                            parts=1,
+                        )
+                        return dest if (ok or dest.exists()) else None
+
+                    for fut in as_completed(
+                        [small_pool.submit(dl_small, it) for it in other_items]
+                    ):
+                        p = fut.result()
+                        if p is not None:
+                            downloaded.append(p)
+            logger.info("Selective download complete: %d file(s)", len(downloaded))
+            return downloaded
+        except _RangesUnsupported:
+            logger.info(
+                "Server ignored HTTP ranges for selective ZIP download; falling back to full ZIPs."
+            )
+
+    if concurrent_files > 1 and parts > 1 and zip_items:
+        large_zips = [
+            it
+            for it in zip_items
+            if it.md5 and isinstance(it.size, int) and it.size >= MIN_PARALLEL_DOWNLOAD_SIZE
+        ]
+        small_items = [it for it in eligible_items if it not in large_zips]
+        alloc = _allocate_parts_proportionally([it.size for it in large_zips], parts)
+        stop = Event()
+        verifier = (
+            ThreadPoolExecutor(max_workers=min(4, max(1, len(large_zips))))
+            if verify_in_background
+            else None
+        )
+        local_pending: list[Future[None]] = []
+        created_parts: list[Path] = []
+        try:
+            range_groups: list[tuple[DownloadItem, Path, str, list[tuple[str, int, int]]]] = []
+            for item, n_parts in zip(large_zips, alloc, strict=True):
+                dest_path = downloads_dir / item.filename
+                if (
+                    dest_path.exists()
+                    and not force
+                    and item.md5
+                    and _calculate_md5(dest_path) == item.md5
+                ):
+                    downloaded.append(dest_path)
+                    continue
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{dest_path.name}.", suffix=".part", dir=downloads_dir
+                )
+                part_path = Path(tmp_name)
+                with os.fdopen(fd, "wb") as output:
+                    output.truncate(item.size)
+                api_url = _add_key_param(item.url, api_key)
+                resolved_url = _resolve_redirect_url(api_url, timeout)
+                ranges = [
+                    (resolved_url, i * item.size // n_parts, (i + 1) * item.size // n_parts - 1)
+                    for i in range(n_parts)
+                ]
+                range_groups.append((item, part_path, api_url, ranges))
+                created_parts.append(part_path)
+                logger.info(
+                    "Downloading %s in %d parallel HTTP ranges (concurrent)",
+                    item.filename,
+                    n_parts,
+                )
+
+            total_range_workers = sum(len(g[3]) for g in range_groups)
+            with ThreadPoolExecutor(
+                max_workers=max(1, total_range_workers + min(4, len(small_items)))
+            ) as pool:
+                small_futs = []
+                for it in small_items:
+                    dest = downloads_dir / it.filename
+                    small_futs.append(
+                        (
+                            dest,
+                            pool.submit(
+                                download_file,
+                                url=it.url,
+                                dest_path=dest,
+                                api_key=api_key,
+                                expected_md5=it.md5,
+                                force=force,
+                                connect_timeout_seconds=connect_timeout,
+                                read_timeout_seconds=read_timeout,
+                                expected_size=it.size,
+                                parts=1,
+                            ),
+                        )
+                    )
+
+                fut_to_idx: dict[Future[None], int] = {}
+                remaining_per_zip = [len(g[3]) for g in range_groups]
+                for g_idx, (item, part_path, api_url, ranges) in enumerate(range_groups):
+                    for resolved_url, s, e in ranges:
+                        f = pool.submit(
+                            _download_range_to_offset,
+                            resolved_url,
+                            part_path,
+                            s,
+                            e,
+                            s,
+                            item.size,
+                            timeout,
+                            stop,
+                            refresh_url=(lambda u=api_url: _resolve_redirect_url(u, timeout)),
+                        )
+                        fut_to_idx[f] = g_idx
+
+                try:
+                    for fut in as_completed(fut_to_idx):
+                        fut.result()
+                        g_idx = fut_to_idx[fut]
+                        remaining_per_zip[g_idx] -= 1
+                        if remaining_per_zip[g_idx] == 0:
+                            item, part_path, _, _ = range_groups[g_idx]
+                            dest_path = downloads_dir / item.filename
+                            logger.info(
+                                "Transferred: %s (%s)", dest_path.name, format_size(item.size)
+                            )
+                            if verifier is not None:
+                                local_pending.append(
+                                    verifier.submit(
+                                        _verify_and_publish_zip,
+                                        part_path,
+                                        dest_path,
+                                        item.md5 or "",
+                                    )
+                                )
+                            else:
+                                _verify_and_publish_zip(part_path, dest_path, item.md5 or "")
+                            downloaded.append(dest_path)
+                    for dest, sf in small_futs:
+                        ok = sf.result()
+                        if ok or dest.exists():
+                            downloaded.append(dest)
+                finally:
+                    stop.set()
+
+            for vf in local_pending:
+                vf.result()
+        finally:
+            if verifier is not None:
+                verifier.shutdown(wait=True)
+            for part_path in created_parts:
+                part_path.unlink(missing_ok=True)
+
+        logger.info("Concurrent download complete: %d file(s)", len(downloaded))
+        return downloaded
 
     session = requests.Session()
-    downloaded: list[Path] = []
     try:
-        for item in items:
-            if not item.url:
-                logger.warning("No URL for %s, skipping", item.filename)
-                continue
-
-            if _should_skip_ngd_download(item.filename, settings):
-                logger.info("Skipping excluded NGD file: %s", item.filename)
-                continue
-
+        for item in eligible_items:
             dest_path = downloads_dir / item.filename
             was_downloaded = download_file(
                 url=item.url,

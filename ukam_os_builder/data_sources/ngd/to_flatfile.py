@@ -12,6 +12,7 @@ UK address matching. This includes:
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
@@ -24,9 +25,15 @@ from ukam_os_builder.data_sources.ngd.ngd_exclusions import (
     get_configured_ngd_excluded_stems,
     ngd_file_matches_excluded_stem,
 )
+from ukam_os_builder.os_builder.extract import _parse_duckdb_memory_limit_bytes
 from ukam_os_builder.os_builder.output import Writer, build_writer
 
 logger = logging.getLogger(__name__)
+
+# Single-pass flatfile materialises all ~69M national addresses in memory (~20-25 GiB)
+# and exports chunks concurrently. Require at least 64 GiB effective DuckDB memory so
+# small machines (16-64 GiB host RAM) automatically remain on the low-RAM chunked loop.
+SINGLE_PASS_MIN_MEMORY_BYTES = 64 * (1 << 30)
 
 
 # Core features in metadata lookup priority order.
@@ -776,12 +783,267 @@ def run_flatfile_step(settings: Settings, force: bool = False) -> list[Path | st
     return output_files
 
 
+def _dedup_query_sql(*, chunk_expr: str | None = None) -> str:
+    """Build SQL that appends custom floor-level variants via UNION ALL and deduplicates."""
+    extra_col = f",\n            {chunk_expr} AS _chunk_id" if chunk_expr is not None else ""
+    return f"""
+        WITH base AS (
+            SELECT
+                uprn, address_concat, postcode, filename,
+                classificationcode, parentuprn, rootuprn,
+                hierarchylevel, floorlevel, lowestfloorlevel, highestfloorlevel,
+                lowertierlocalauthoritygsscode,
+                feature_type, address_status, build_status
+            FROM all_full_addresses_enriched
+            WHERE feature_type <> 'Non-Addressable Object'
+        ),
+        level_parsed AS (
+            SELECT
+                uprn, address_concat, postcode,
+                classificationcode, parentuprn, rootuprn,
+                hierarchylevel, floorlevel, lowestfloorlevel, highestfloorlevel,
+                lowertierlocalauthoritygsscode,
+                address_status, build_status,
+                CASE
+                    WHEN split_part(floorlevel, ',', 1) ~ '^-?[0-9]+$'
+                        THEN CAST(split_part(floorlevel, ',', 1) AS INTEGER)
+                    ELSE NULL
+                END AS level_int
+            FROM base
+            WHERE floorlevel IS NOT NULL
+              AND address_concat IS NOT NULL
+              AND address_concat <> ''
+        ),
+        custom_levels AS (
+            SELECT
+                uprn,
+                TRIM(concat(
+                    CASE level_int
+                        WHEN -1 THEN 'BASEMENT'
+                        WHEN 0 THEN 'GROUND'
+                        WHEN 1 THEN 'FIRST'
+                        WHEN 2 THEN 'SECOND'
+                        WHEN 3 THEN 'THIRD'
+                        WHEN 4 THEN 'FOURTH'
+                        WHEN 5 THEN 'FIFTH'
+                        WHEN 6 THEN 'SIXTH'
+                    END,
+                    ' ',
+                    address_concat
+                )) AS address_concat,
+                postcode,
+                'CUSTOM_LEVEL' AS filename,
+                classificationcode, parentuprn, rootuprn,
+                hierarchylevel, floorlevel, lowestfloorlevel, highestfloorlevel,
+                lowertierlocalauthoritygsscode,
+                'Custom Level' AS feature_type,
+                address_status, build_status
+            FROM level_parsed
+            WHERE level_int BETWEEN -1 AND 6
+        ),
+        combined AS (
+            SELECT * FROM base
+            UNION ALL
+            SELECT * FROM custom_levels
+        )
+        SELECT
+            uprn AS unique_id,
+            address_concat,
+            postcode,
+            filename,
+            classificationcode,
+            parentuprn,
+            lowertierlocalauthoritygsscode,
+            floorlevel{extra_col}
+        FROM combined
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY uprn, address_concat
+            ORDER BY
+                CASE feature_type
+                    WHEN 'Built Address' THEN 1
+                    WHEN 'Pre-Build Address' THEN 2
+                    WHEN 'Royal Mail Address' THEN 3
+                    WHEN 'Historic Address' THEN 4
+                    WHEN 'Non-Addressable Object' THEN 5
+                    WHEN 'Custom Level' THEN 6
+                    ELSE 9
+                END,
+                CASE
+                    WHEN lower(coalesce(address_status, '')) = 'approved' THEN 1
+                    WHEN lower(coalesce(address_status, '')) = 'provisional' THEN 2
+                    WHEN lower(coalesce(address_status, '')) = 'alternative' THEN 3
+                    WHEN lower(coalesce(address_status, '')) = 'historical' THEN 9
+                    ELSE 5
+                END,
+                CASE
+                    WHEN lower(coalesce(build_status, '')) = 'built complete' THEN 1
+                    WHEN lower(coalesce(build_status, '')) = 'under construction' THEN 2
+                    WHEN lower(coalesce(build_status, '')) = 'prebuild' THEN 3
+                    WHEN lower(coalesce(build_status, '')) = 'historic' THEN 8
+                    WHEN lower(coalesce(build_status, '')) = 'demolished' THEN 9
+                    ELSE 5
+                END,
+                filename,
+                classificationcode NULLS LAST,
+                floorlevel NULLS LAST,
+                parentuprn NULLS LAST
+        ) = 1
+    """
+
+
+def _should_use_single_pass(
+    settings: Settings,
+    con: duckdb.DuckDBPyConnection,
+) -> bool:
+    """Gate single-pass flatfile mode on effective DuckDB memory to protect small machines."""
+    mode = settings.processing.flatfile_single_pass
+    if mode == "never":
+        return False
+    if mode == "always":
+        return True
+    row = con.execute("SELECT current_setting('memory_limit')").fetchone()
+    if not row or not isinstance(row[0], str):
+        return False
+    limit_bytes = _parse_duckdb_memory_limit_bytes(row[0])
+    if limit_bytes is None:
+        return False
+    use_single = limit_bytes >= SINGLE_PASS_MIN_MEMORY_BYTES
+    logger.info(
+        "Flatfile mode auto-selection: DuckDB memory_limit=%s (%d bytes) -> %s",
+        row[0],
+        limit_bytes,
+        "single-pass" if use_single else "low-RAM chunked",
+    )
+    return use_single
+
+
+def _parquet_row_count(con: duckdb.DuckDBPyConnection, parquet_path: Path) -> int:
+    row = con.execute(
+        "SELECT COALESCE(SUM(row_group_num_rows), 0) FROM parquet_metadata(?)",
+        [parquet_path.as_posix()],
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _write_flatfiles_single_pass(
+    settings: Settings,
+    destination: Writer,
+    con: duckdb.DuckDBPyConnection,
+    parquet_files: list[Path],
+) -> list[Path | str]:
+    """Single-pass NGD flatfile transform + parallel chunk export for high-RAM machines."""
+    num_chunks = settings.processing.num_chunks
+    con.execute("SET preserve_insertion_order = false")
+
+    logger.info("Single-pass flatfile transformation (%d output chunk(s))...", num_chunks)
+    _create_metadata_lookup_view(con, parquet_files, uprn_predicate=None)
+
+    created_views: list[str] = []
+    for path in parquet_files:
+        stem = path.stem.lower()
+        view_name = f"addr_{stem.replace('-', '_')}"
+        if stem in CORE_FEATURE_TYPE_BY_STEM:
+            _create_core_feature_view(con, view_name, path, CORE_FEATURE_TYPE_BY_STEM[stem], None)
+        elif stem in ALTADD_FEATURE_TYPE_BY_STEM:
+            _create_altadd_view(con, view_name, path, ALTADD_FEATURE_TYPE_BY_STEM[stem], None)
+        else:
+            _create_royal_mail_view(con, view_name, path, None)
+        created_views.append(view_name)
+
+    union_sql = " \nUNION ALL\n".join(f"SELECT * FROM {v}" for v in created_views)
+    logger.info(
+        "Enriching all addresses in a single pass across %d source views...", len(created_views)
+    )
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE all_full_addresses_enriched AS
+        SELECT
+            a.uprn,
+            a.address_concat,
+            a.postcode,
+            a.filename,
+            COALESCE(a.classificationcode, m.classificationcode) AS classificationcode,
+            COALESCE(a.parentuprn, m.parentuprn) AS parentuprn,
+            COALESCE(a.rootuprn, m.rootuprn) AS rootuprn,
+            COALESCE(a.hierarchylevel, m.hierarchylevel) AS hierarchylevel,
+            COALESCE(a.floorlevel, m.floorlevel) AS floorlevel,
+            COALESCE(a.lowestfloorlevel, m.lowestfloorlevel) AS lowestfloorlevel,
+            COALESCE(a.highestfloorlevel, m.highestfloorlevel) AS highestfloorlevel,
+            b.lowertierlocalauthoritygsscode AS lowertierlocalauthoritygsscode,
+            a.feature_type,
+            a.address_status,
+            a.build_status
+        FROM ({union_sql}) a
+        LEFT JOIN uprn_metadata_lookup m ON a.uprn = m.uprn
+        LEFT JOIN builtaddress_ltla_lookup b ON a.uprn = b.uprn;
+        """
+    )
+
+    chunk_expr = "0" if num_chunks <= 1 else f"abs(hash(uprn)) % {num_chunks}"
+    logger.info("Generating custom level variants and deduplicating in a single pass...")
+    con.execute(
+        f"CREATE OR REPLACE TABLE all_full_addresses_dedup_mat AS {_dedup_query_sql(chunk_expr=chunk_expr)};"
+    )
+    con.execute("DROP TABLE all_full_addresses_enriched;")
+
+    counts = {
+        int(cid): int(cnt)
+        for cid, cnt in con.execute(
+            "SELECT _chunk_id, COUNT(*) FROM all_full_addresses_dedup_mat GROUP BY _chunk_id"
+        ).fetchall()
+    }
+    total_count = sum(counts.values())
+    order_clause = (
+        "ORDER BY postcode, unique_id" if settings.processing.sort_output_by_postcode else ""
+    )
+
+    def export_one(chunk_index: int, cursor: duckdb.DuckDBPyConnection) -> Path | str:
+        chunk_count = counts.get(chunk_index, 0)
+        where = "" if num_chunks <= 1 else f"WHERE _chunk_id = {chunk_index}"
+        query = (
+            "SELECT unique_id, address_concat, postcode, filename, "
+            "classificationcode, parentuprn, lowertierlocalauthoritygsscode, floorlevel "
+            f"FROM all_full_addresses_dedup_mat {where} {order_clause}"
+        )
+        return destination.write_query(
+            cursor,
+            query,
+            chunk_index,
+            chunk_count,
+            compression=settings.processing.parquet_compression,
+            compression_level=settings.processing.parquet_compression_level,
+        )
+
+    if num_chunks > 1 and not destination.is_remote:
+        logger.info("Exporting %d chunks in parallel...", num_chunks)
+
+        def export_with_cursor(idx: int) -> Path | str:
+            cursor = con.cursor()
+            try:
+                return export_one(idx, cursor)
+            finally:
+                cursor.close()
+
+        with ThreadPoolExecutor(max_workers=min(num_chunks, 10)) as pool:
+            futures = [pool.submit(export_with_cursor, idx) for idx in range(num_chunks)]
+            output_files = [f.result() for f in futures]
+    else:
+        output_files = [export_one(idx, con) for idx in range(num_chunks)]
+
+    con.execute("DROP TABLE all_full_addresses_dedup_mat;")
+    logger.info("Total addresses after deduplication: %d", total_count)
+    return output_files
+
+
 def _write_flatfiles(
     settings: Settings,
     destination: Writer,
     con: duckdb.DuckDBPyConnection,
     parquet_files: list[Path],
 ) -> list[Path | str]:
+    if _should_use_single_pass(settings, con):
+        return _write_flatfiles_single_pass(settings, destination, con, parquet_files)
+
     num_chunks = settings.processing.num_chunks
 
     # Export to parquet file(s)
@@ -823,35 +1085,46 @@ def _write_flatfiles(
 
         logger.info("Created %d address views", len(created_views))
 
-        # Union all views into a single table
+        # Union + enrich directly into all_full_addresses_enriched (avoids double table copy).
         union_sql = " \nUNION ALL\n".join(f"SELECT * FROM {v}" for v in created_views)
-        logger.info("Creating union table of all addresses...")
-        con.execute(f"""
-            CREATE OR REPLACE TABLE all_full_addresses AS
-            {union_sql};
-        """)
-
-        # Enrich with metadata from lookup table
         logger.info("Enriching addresses with metadata from core files...")
-        _enrich_with_metadata(con)
-
-        # Generate custom level variants
-        logger.info("Generating custom level address variants...")
-        _create_custom_level_rows(con)
-
-        # Create deduplicated view
-        logger.info("Creating deduplicated view...")
-        _create_dedup_view(con)
-
-        # Get count
-        count_result = con.execute("SELECT COUNT(*) FROM all_full_addresses_dedup").fetchone()
-        chunk_count = count_result[0] if count_result else 0
-        logger.info(
-            "Chunk %d/%d addresses after deduplication: %d",
-            chunk_index + 1,
-            chunk_total,
-            chunk_count,
+        con.execute(
+            f"""
+            CREATE OR REPLACE TABLE all_full_addresses_enriched AS
+            SELECT
+                a.uprn,
+                a.address_concat,
+                a.postcode,
+                a.filename,
+                COALESCE(a.classificationcode, m.classificationcode) AS classificationcode,
+                COALESCE(a.parentuprn, m.parentuprn) AS parentuprn,
+                COALESCE(a.rootuprn, m.rootuprn) AS rootuprn,
+                COALESCE(a.hierarchylevel, m.hierarchylevel) AS hierarchylevel,
+                COALESCE(a.floorlevel, m.floorlevel) AS floorlevel,
+                COALESCE(a.lowestfloorlevel, m.lowestfloorlevel) AS lowestfloorlevel,
+                COALESCE(a.highestfloorlevel, m.highestfloorlevel) AS highestfloorlevel,
+                b.lowertierlocalauthoritygsscode AS lowertierlocalauthoritygsscode,
+                a.feature_type,
+                a.address_status,
+                a.build_status
+            FROM ({union_sql}) a
+            LEFT JOIN uprn_metadata_lookup m ON a.uprn = m.uprn
+            LEFT JOIN builtaddress_ltla_lookup b ON a.uprn = b.uprn;
+            """
         )
+
+        # Fold custom level rows via UNION ALL and deduplicate in one view.
+        logger.info("Creating deduplicated view...")
+        con.execute(
+            f"CREATE OR REPLACE TEMP VIEW all_full_addresses_dedup AS {_dedup_query_sql()};"
+        )
+
+        # For local writers, avoid executing the dedup WINDOW twice just to log COUNT(*);
+        # read the exact row count from Parquet footer metadata after COPY instead.
+        chunk_count = 0
+        if destination.is_remote:
+            count_result = con.execute("SELECT COUNT(*) FROM all_full_addresses_dedup").fetchone()
+            chunk_count = count_result[0] if count_result else 0
 
         # Export chunk
         chunk_name = destination.chunk_name(chunk_index)
@@ -868,6 +1141,14 @@ def _write_flatfiles(
             chunk_count,
             compression=settings.processing.parquet_compression,
             compression_level=settings.processing.parquet_compression_level,
+        )
+        if not destination.is_remote and isinstance(output_path, Path):
+            chunk_count = _parquet_row_count(con, output_path)
+        logger.info(
+            "Chunk %d/%d addresses after deduplication: %d",
+            chunk_index + 1,
+            chunk_total,
+            chunk_count,
         )
         return output_path, chunk_count
 

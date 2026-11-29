@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import shutil
 import tempfile
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from ukam_os_builder.data_sources.ngd.ngd_exclusions import (
 from ukam_os_builder.data_sources.ngd.parallel_zip import (
     DECODER_THREADS,
     copy_zip_member,
+    decode_gzip_member,
     find_rapidgzip,
 )
 
@@ -62,6 +64,7 @@ class _ZipCsvMember:
     uncompressed_size: int = 0
     compressed_size: int = 0
     compress_type: int = zipfile.ZIP_STORED
+    preframed_gz_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -192,9 +195,15 @@ def _sql_string(value: str) -> str:
     return value.replace("'", "''")
 
 
-def _processing_parquet_options(settings: Settings | None) -> tuple[str, int]:
+def _processing_parquet_options(settings: Settings | None) -> tuple[str, int | None]:
     if settings is None:
         return "zstd", 9
+
+    if settings.processing.intermediate_parquet_compression is not None:
+        return (
+            settings.processing.intermediate_parquet_compression,
+            settings.processing.intermediate_parquet_compression_level,
+        )
 
     return (
         settings.processing.parquet_compression,
@@ -267,15 +276,20 @@ def _copy_csv_source_to_parquet(
 
     logger.debug("Converting %s -> %s", csv_source, output_path.name)
 
+    copy_options = [
+        "FORMAT 'PARQUET'",
+        f"COMPRESSION '{_sql_string(compression)}'",
+    ]
+    if compression_level is not None and compression.lower() in {"zstd", "gzip"}:
+        copy_options.append(f"COMPRESSION_LEVEL {compression_level}")
+
     try:
         con.execute(
             f"""
             COPY (
                 SELECT {projection} FROM read_csv_auto(?{reader_options})
             ) TO '{_sql_string(temporary_path.as_posix())}' (
-                FORMAT 'PARQUET',
-                COMPRESSION '{_sql_string(compression)}',
-                COMPRESSION_LEVEL {compression_level}
+                {", ".join(copy_options)}
             );
             """,
             parameters,
@@ -541,6 +555,36 @@ def _plan_disk_extraction(
     )
 
 
+def _stage_member_csv(
+    archive_path: Path,
+    member: _ZipCsvMember,
+    csv_path: Path,
+    rapidgzip: str | None,
+    *,
+    scratch: Path,
+    decoder_threads: int,
+) -> None:
+    if member.preframed_gz_path is not None:
+        if rapidgzip is None:
+            raise RuntimeError("Pre-framed .ngd_member.gz extraction requires rapidgzip")
+        decode_gzip_member(
+            member.preframed_gz_path,
+            member.uncompressed_size,
+            csv_path,
+            rapidgzip,
+            decoder_threads=decoder_threads,
+        )
+        return
+    copy_zip_member(
+        archive_path,
+        member.name,
+        csv_path,
+        rapidgzip,
+        scratch=scratch,
+        decoder_threads=decoder_threads,
+    )
+
+
 def _convert_member_via_temp_csv(
     archive_path: Path,
     member: _ZipCsvMember,
@@ -556,9 +600,9 @@ def _convert_member_via_temp_csv(
     with tempfile.TemporaryDirectory(prefix="tmp_ngd_extract_", dir=scratch_root) as temporary_dir:
         scratch = Path(temporary_dir)
         csv_path = scratch / "source.csv"
-        copy_zip_member(
+        _stage_member_csv(
             archive_path,
-            member.name,
+            member,
             csv_path,
             rapidgzip,
             scratch=scratch,
@@ -580,6 +624,127 @@ def _convert_member_via_temp_csv(
             )
 
 
+def _convert_ngd_via_disk_pipelined(
+    pending: list[tuple[Path, _ZipCsvMember]],
+    settings: Settings,
+    force: bool,
+    *,
+    cpu_count: int,
+    rapidgzip: str | None,
+) -> None:
+    """Overlap stock rapidgzip decoding with high-thread DuckDB CSV->Parquet conversion."""
+    large_threshold = 1 << 30  # 1 GiB uncompressed
+    large_jobs = [job for job in pending if job[1].uncompressed_size >= large_threshold]
+    small_jobs = [job for job in pending if job[1].uncompressed_size < large_threshold]
+
+    # Stock rapidgzip plateaus at 16 decoder threads per member due to single-threaded writev().
+    # Giving large members high DuckDB thread counts prevents 110 cores sitting idle during COPY.
+    large_decoder_threads = min(DECODER_THREADS, cpu_count) if rapidgzip is not None else 1
+    large_duckdb_threads = min(cpu_count, max(16, cpu_count - large_decoder_threads))
+    small_decoder_threads = min(DECODER_THREADS, max(1, cpu_count // 4))
+    small_duckdb_threads = min(16, max(1, cpu_count // 4))
+
+    logger.info(
+        "Pipelined NGD extraction: %d large member(s) (decode=%dt, duckdb=%dt) "
+        "and %d small member(s) (decode=%dt, duckdb=%dt).",
+        len(large_jobs),
+        large_decoder_threads,
+        large_duckdb_threads,
+        len(small_jobs),
+        small_decoder_threads,
+        small_duckdb_threads,
+    )
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as large_duck_pool,
+        ThreadPoolExecutor(max_workers=max(1, min(4, len(small_jobs)))) as small_pool,
+        ThreadPoolExecutor(max_workers=2) as cleanup_pool,
+    ):
+        cleanup_futs: list[Future[None]] = []
+
+        def convert_staged(
+            tmp_dir: Path,
+            csv_path: Path,
+            member: _ZipCsvMember,
+            duckdb_threads: int,
+            mem_shares: int,
+        ) -> Path:
+            try:
+                config: dict[str, object] = {
+                    "temp_directory": str(tmp_dir / "spill"),
+                    "threads": duckdb_threads,
+                }
+                with create_duckdb_connection(settings, config=config) as con:
+                    _share_duckdb_memory_limit(con, mem_shares)
+                    return _copy_csv_source_to_parquet(
+                        con=con,
+                        csv_source=csv_path.as_posix(),
+                        output_path=member.output_path,
+                        force=force,
+                        settings=settings,
+                    )
+            finally:
+                # Unlinking a 19 GB temp CSV on ext4 takes ~0.5 s; run asynchronously
+                # so the next DuckDB conversion starts immediately.
+                cleanup_futs.append(cleanup_pool.submit(shutil.rmtree, tmp_dir, True))
+
+        small_futs = [
+            small_pool.submit(
+                _convert_member_via_temp_csv,
+                archive_path,
+                member,
+                settings,
+                force,
+                scratch_root=settings.paths.extracted_dir,
+                rapidgzip=rapidgzip,
+                decoder_threads=small_decoder_threads,
+                workers=max(2, len(small_jobs) + 1),
+                duckdb_threads=small_duckdb_threads,
+            )
+            for archive_path, member in small_jobs
+        ]
+
+        # Decode large members while the previous large member converts in DuckDB.
+        # Cap in-flight large CSVs at 2 to bound peak scratch space.
+        in_flight_large: list[Future[Path]] = []
+        all_large_futs: list[Future[Path]] = []
+        try:
+            for archive_path, member in large_jobs:
+                while len(in_flight_large) >= 2:
+                    in_flight_large.pop(0).result()
+                tmp_dir = Path(
+                    tempfile.mkdtemp(prefix="tmp_ngd_extract_", dir=settings.paths.extracted_dir)
+                )
+                csv_path = tmp_dir / "source.csv"
+                try:
+                    _stage_member_csv(
+                        archive_path,
+                        member,
+                        csv_path,
+                        rapidgzip,
+                        scratch=tmp_dir,
+                        decoder_threads=large_decoder_threads,
+                    )
+                except Exception:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    raise
+                fut = large_duck_pool.submit(
+                    convert_staged, tmp_dir, csv_path, member, large_duckdb_threads, 2
+                )
+                in_flight_large.append(fut)
+                all_large_futs.append(fut)
+
+            for fut in in_flight_large:
+                fut.result()
+            for fut in small_futs:
+                fut.result()
+        finally:
+            for fut in all_large_futs + small_futs:
+                fut.cancel()
+            for cfut in cleanup_futs:
+                cfut.result()
+
+
 def _convert_ngd_via_disk(
     archive_members: list[tuple[Path, list[_ZipCsvMember]]],
     settings: Settings,
@@ -599,6 +764,34 @@ def _convert_ngd_via_disk(
     cpu_count = _available_cpu_count()
     rapidgzip = find_rapidgzip()
     free_bytes = shutil.disk_usage(settings.paths.extracted_dir).free
+
+    # Only use pipelined extraction when there are enough cores AND enough free scratch disk
+    # for up to 2 in-flight large members plus small members; otherwise fall back to
+    # resource-bounded _plan_disk_extraction().
+    if settings.processing.ngd_extract_pipeline and cpu_count >= 16:
+        has_rgz = rapidgzip is not None
+        large_jobs = [m for _, m in pending if m.uncompressed_size >= (1 << 30)]
+        small_jobs = [m for _, m in pending if m.uncompressed_size < (1 << 30)]
+        pipeline_scratch = sum(
+            _estimate_member_scratch_bytes(m, use_rapidgzip=has_rgz)
+            for m in large_jobs[:2] + small_jobs
+        )
+        if free_bytes >= pipeline_scratch:
+            _convert_ngd_via_disk_pipelined(
+                pending,
+                settings,
+                force,
+                cpu_count=cpu_count,
+                rapidgzip=rapidgzip,
+            )
+            return outputs
+        logger.info(
+            "Free scratch disk (%d bytes) below pipelined estimate (~%d bytes); "
+            "falling back to disk-bounded extraction scheduler.",
+            free_bytes,
+            pipeline_scratch,
+        )
+
     plan = _plan_disk_extraction(
         pending,
         cpu_count=cpu_count,
@@ -748,14 +941,48 @@ def run_extract_step(
     # Ensure directories exist
     extracted_dir.mkdir(parents=True, exist_ok=True)
 
+    source_type = settings.source.type
+    ngd_excluded_stems = get_configured_ngd_excluded_stems(settings)
+
+    # Support pre-framed .ngd_member.gz files produced by selective remote-ZIP downloads.
+    if convert_to_parquet and source_type.lower() == "ngd":
+        preframed_gzs = (
+            sorted(downloads_dir.glob("*.ngd_member.gz")) if downloads_dir.exists() else []
+        )
+        if preframed_gzs:
+            parquet_dir = extracted_dir / "parquet"
+            archive_members: list[tuple[Path, list[_ZipCsvMember]]] = []
+            for gz_path in preframed_gzs:
+                meta_path = gz_path.with_name(gz_path.name + ".meta.json")
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                member_name = meta["member"]
+                member_path = Path(member_name)
+                if not _should_convert_csv_to_parquet(member_path, source_type, ngd_excluded_stems):
+                    continue
+                member = _ZipCsvMember(
+                    name=member_name,
+                    uri=gz_path.as_posix(),
+                    output_path=parquet_dir / f"{member_path.stem}.parquet",
+                    uncompressed_size=int(meta["file_size"]),
+                    compressed_size=int(meta["compress_size"]),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                    preframed_gz_path=gz_path,
+                )
+                archive_members.append((gz_path, [member]))
+            if archive_members:
+                logger.info(
+                    "Found %d pre-framed NGD member .gz file(s) to extract", len(archive_members)
+                )
+                parquet_files = _convert_ngd_via_disk(archive_members, settings, force)
+                logger.info("Extraction complete: %d parquet files", len(parquet_files))
+                return parquet_files
+
     # Find downloaded zips
     zip_files = find_downloaded_zips(downloads_dir)
     if not zip_files:
         logger.warning("No zip files found in %s. Run --step download first.", downloads_dir)
         return []
 
-    source_type = settings.source.type
-    ngd_excluded_stems = get_configured_ngd_excluded_stems(settings)
     filtered_zip_files = _filter_zips_for_source(zip_files, source_type, ngd_excluded_stems)
     if len(filtered_zip_files) != len(zip_files):
         logger.info(
