@@ -85,6 +85,10 @@ class OSDownloadSettings(StrictBaseModel):
     download_parts: int = Field(
         default=DEFAULT_DOWNLOAD_PARTS, ge=1, le=MAX_DOWNLOAD_PARTS, strict=True
     )
+    selective_zip_members: bool = False
+    concurrent_files: int = Field(default=1, ge=1, le=32)
+    verify_in_background: bool = False
+    skip_non_canonical_ngd: bool = False
 
     @field_validator("package_id", "version_id")
     @classmethod
@@ -116,12 +120,17 @@ class ProcessingSettings(StrictBaseModel):
 
     parquet_compression: str = "zstd"
     parquet_compression_level: int = 9
+    intermediate_parquet_compression: str | None = None
+    intermediate_parquet_compression_level: int | None = None
     sort_output_by_postcode: bool = True
     duckdb_memory_limit: str | None = None
+    duckdb_preserve_insertion_order: bool | None = None
     num_chunks: int = 10
     ngd_excluded_stems: list[str] = Field(default_factory=lambda: list(DEFAULT_NGD_EXCLUDED_STEMS))
     ngd_keep_all_columns: bool = False
     ngd_extract_to_disk: bool = Field(default=False, strict=True)
+    ngd_extract_pipeline: bool = False
+    flatfile_single_pass: Literal["auto", "always", "never"] = "auto"
     abp_excluded_logical_statuses: list[int] = Field(
         default_factory=lambda: list(DEFAULT_ABP_EXCLUDED_LOGICAL_STATUSES)
     )
@@ -429,5 +438,8 @@ def create_duckdb_connection(
     if settings.processing.duckdb_memory_limit:
         con.execute(f"SET memory_limit = '{settings.processing.duckdb_memory_limit}'")
         _log_duckdb_memory_limit(settings.processing.duckdb_memory_limit)
+
+    if settings.processing.duckdb_preserve_insertion_order is False:
+        con.execute("SET preserve_insertion_order = false")
 
     return con

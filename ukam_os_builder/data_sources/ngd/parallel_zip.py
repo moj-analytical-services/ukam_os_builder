@@ -70,6 +70,56 @@ def _write_gzip_member(archive_path: Path, info: zipfile.ZipInfo, gzip_path: Pat
         framed.write(struct.pack("<II", info.CRC, info.file_size & 0xFFFF_FFFF))
 
 
+def _run_rapidgzip(cmd: list[str], csv_path: Path, expected_size: int) -> None:
+    process = subprocess.run(  # nosec B603
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if process.returncode:
+        stderr_text = process.stderr.decode(errors="replace").strip()
+        unrecoverable = _error_from_rapidgzip_stderr(stderr_text)
+        if unrecoverable is not None:
+            raise unrecoverable
+        raise zipfile.BadZipFile(
+            stderr_text or f"rapidgzip exited with status {process.returncode}"
+        )
+    if csv_path.stat().st_size != expected_size:
+        raise zipfile.BadZipFile("Decompressed member size mismatch")
+
+
+def decode_gzip_member(
+    gzip_path: Path,
+    expected_size: int,
+    csv_path: Path,
+    rapidgzip: str,
+    *,
+    decoder_threads: int,
+) -> None:
+    """Decode and CRC-verify a pre-framed .gz member with stock rapidgzip."""
+    if decoder_threads < 1:
+        raise ValueError("decoder_threads must be >= 1")
+    try:
+        _run_rapidgzip(
+            [
+                rapidgzip,
+                "--decompress",
+                "--verify",
+                "--decoder-parallelism",
+                str(decoder_threads),
+                "--output",
+                str(csv_path.resolve()),
+                str(gzip_path.resolve()),
+            ],
+            csv_path,
+            expected_size,
+        )
+    except Exception:
+        csv_path.unlink(missing_ok=True)
+        raise
+
+
 def copy_zip_member(
     archive_path: Path,
     member_name: str,
@@ -92,7 +142,7 @@ def copy_zip_member(
                 try:
                     _write_gzip_member(archive_path, info, gzip_path)
                     # Resolved binary path, fixed flags, and resolved scratch paths with shell=False.
-                    process = subprocess.run(  # nosec B603
+                    _run_rapidgzip(
                         [
                             rapidgzip,
                             "--decompress",
@@ -103,20 +153,9 @@ def copy_zip_member(
                             str(csv_path.resolve()),
                             str(gzip_path.resolve()),
                         ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                        check=False,
+                        csv_path,
+                        info.file_size,
                     )
-                    if process.returncode:
-                        stderr_text = process.stderr.decode(errors="replace").strip()
-                        unrecoverable = _error_from_rapidgzip_stderr(stderr_text)
-                        if unrecoverable is not None:
-                            raise unrecoverable
-                        raise zipfile.BadZipFile(
-                            stderr_text or f"rapidgzip exited with status {process.returncode}"
-                        )
-                    if csv_path.stat().st_size != info.file_size:
-                        raise zipfile.BadZipFile("Decompressed member size mismatch")
                     return
                 except (OSError, struct.error, zipfile.BadZipFile) as exc:
                     csv_path.unlink(missing_ok=True)
