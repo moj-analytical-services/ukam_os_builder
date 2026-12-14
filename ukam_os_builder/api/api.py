@@ -218,7 +218,7 @@ def render_annotated_config(config: dict[str, object]) -> str:
         f"  ngd_extract_to_disk: {str(processing.get('ngd_extract_to_disk', True)).lower()}\n"
         "  # Parquet compression codec for intermediate/final files\n"
         f"  parquet_compression: {processing['parquet_compression']}\n"
-        "  # Compression level (higher usually means smaller files but slower writes)\n"
+        "  # Final compression level. NGD intermediates use level 1 with Zstd.\n"
         f"  parquet_compression_level: {processing['parquet_compression_level']}\n"
         "  # Sort each output chunk by postcode and unique_id before writing\n"
         f"  sort_output_by_postcode: {str(processing['sort_output_by_postcode']).lower()}\n\n"

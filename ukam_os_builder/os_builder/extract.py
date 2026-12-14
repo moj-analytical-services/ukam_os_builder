@@ -248,6 +248,12 @@ def _copy_csv_source_to_parquet(
             SOURCE_NUMERIC_TYPES,
         )
 
+        # These Parquets are staging files. The flatfile writer handles final
+        # ordering and compression on a separate connection.
+        if compression.lower() == "zstd":
+            compression_level = 1
+        con.execute("SET preserve_insertion_order = false")
+
         source_schema = con.execute(
             f"DESCRIBE SELECT * FROM read_csv_auto(?, header=true, all_varchar=true, "
             f"sample_size=2048{reader_options})",
@@ -269,6 +275,8 @@ def _copy_csv_source_to_parquet(
     else:
         reader_options += ", sample_size=1000000"
 
+    # DuckDB only accepts COMPRESSION_LEVEL for Zstd Parquets.
+    level_sql = f", COMPRESSION_LEVEL {compression_level}" if compression.lower() == "zstd" else ""
     logger.debug("Converting %s -> %s", csv_source, output_path.name)
 
     try:
@@ -278,8 +286,7 @@ def _copy_csv_source_to_parquet(
                 SELECT {projection} FROM read_csv_auto(?{reader_options})
             ) TO '{_sql_string(temporary_path.as_posix())}' (
                 FORMAT 'PARQUET',
-                COMPRESSION '{_sql_string(compression)}',
-                COMPRESSION_LEVEL {compression_level}
+                COMPRESSION '{_sql_string(compression)}'{level_sql}
             );
             """,
             parameters,

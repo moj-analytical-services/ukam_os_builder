@@ -60,7 +60,7 @@ processing:
   # Temporary CSVs speed up parallel extraction and are removed after conversion.
   # Set false to verify each selected gzip and stream it directly into DuckDB.
   ngd_extract_to_disk: true
-  # Parquet compression settings
+  # Final Parquet compression. NGD intermediates use level 1 with Zstd.
   parquet_compression: zstd
   parquet_compression_level: 9
 
