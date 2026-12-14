@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -24,6 +25,7 @@ from ukam_os_builder.data_sources.ngd.parallel_zip import (
     copy_zip_member,
     decode_gzip_member,
     find_rapidgzip,
+    verify_gzip_member,
 )
 
 logger = logging.getLogger(__name__)
@@ -517,7 +519,7 @@ def _plan_disk_extraction(
         raise ValueError(
             f"ngd_extract_to_disk requires at least ~{largest_needed:,} free bytes in "
             f"{scratch_dir} ({free_bytes:,} available). "
-            "Free local disk space or use full ZIP downloads with processing.ngd_extract_to_disk: false."
+            "Free local disk space or set processing.ngd_extract_to_disk: false to stream without temporary CSVs."
         )
 
     while workers > 1:
@@ -655,6 +657,14 @@ def _convert_ngd_via_disk(
         try:
             for future in as_completed(futures):
                 future.result()
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                raise
+            raise OSError(
+                exc.errno,
+                f"Insufficient space in {settings.paths.extracted_dir} during NGD extraction. "
+                "Free disk space or set processing.ngd_extract_to_disk: false to avoid temporary CSVs.",
+            ) from exc
         finally:
             for future in futures:
                 future.cancel()
@@ -787,7 +797,21 @@ def run_extract_step(
                     # A new supply may use the same filenames as an earlier extraction.
                     force = True
                 jobs.append((path, [member]))
-            return _convert_ngd_via_disk(jobs, settings, force)
+            if settings.processing.ngd_extract_to_disk:
+                return _convert_ngd_via_disk(jobs, settings, force)
+
+            rapidgzip = find_rapidgzip()
+            threads = _available_cpu_count()
+            outputs = []
+            for path, (member,) in jobs:
+                if force or not member.output_path.exists():
+                    logger.info("Verifying %s before streaming to Parquet", path.name)
+                    verify_gzip_member(
+                        path, member.uncompressed_size, rapidgzip, decoder_threads=threads
+                    )
+                    convert_csv_to_parquet(path, member.output_path, force=force, settings=settings)
+                outputs.append(member.output_path)
+            return outputs
 
     # Find downloaded zips
     zip_files = find_downloaded_zips(downloads_dir)

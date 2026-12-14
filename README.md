@@ -167,9 +167,9 @@ ukam-os-build --config config.yaml
 
 All stages are idempotent. Use `--overwrite` to regenerate outputs (`--force` is accepted as a backward-compatible alias).
 
-### ZIP extraction behavior
+### Extraction behavior
 
-For NGD, the `extract` stage streams CSVs directly from downloaded ZIPs to Parquet by default without persisting extracted CSVs (or set `processing.ngd_extract_to_disk: true` for faster parallel extraction via temporary CSVs). Existing downloaded ZIPs can be processed offline with:
+NGD extraction uses temporary CSVs by default. Set `processing.ngd_extract_to_disk: false` to conserve disk space. To process existing downloads offline, including full ZIPs, run the extract step separately.
 
 ```bash
 ukam-os-build --config config.yaml --step extract
@@ -385,15 +385,15 @@ os_downloads:
   version_id: "<your_version_id>"
   connect_timeout_seconds: 30
   read_timeout_seconds: 300
-  selective_zip_members: false
-  download_parts: 1  # 1 = sequential; e.g. 8 or 16 for parallel byte-range downloads
+  selective_zip_members: true
+  download_parts: 4  # 1 for sequential downloads, up to 64 for parallel transfers
 
 processing:
   parquet_compression: zstd
   parquet_compression_level: 9
   num_chunks: 10
   sort_output_by_postcode: false
-  ngd_extract_to_disk: false
+  ngd_extract_to_disk: true
   ngd_excluded_stems:
     - historicaddress
   abp_excluded_logical_statuses:
@@ -403,26 +403,30 @@ processing:
 
 `parquet_compression` and `parquet_compression_level` apply to intermediate and final Parquet files. Set `sort_output_by_postcode: true` to sort each final NGD chunk by postcode and `unique_id`; this can reduce file size but requires additional sorting work. This controls output order, not which record is kept when deduplication priorities tie.
 
-Set `ngd_extract_to_disk: true` for faster parallel NGD extraction via temporary CSVs (cleaned up automatically). This uses substantially more temporary disk space than the default streaming mode.
+### NGD download and extraction
 
-### Selective NGD downloads
+By default the builder reads remote ZIP directories and downloads only the CSVs
+needed after applying `ngd_excluded_stems`. It saves them as `*.ngd_member.gz`
+with a shared `ngd_members.json` manifest. The four concurrent HTTP ranges
+are shared across selected files. Changing extraction mode does not affect
+download parallelism.
 
-To transfer only the CSVs used by the builder, set `selective_zip_members: true`
-under `os_downloads`. Set `download_parts: 8` or `16` to download in parallel.
-The limit (1–64) is shared across files. The default of 1 downloads ranges sequentially.
+| `processing.ngd_extract_to_disk` | How the builder reads selected files |
+|---|---|
+| `true` (default) | Decompress and verify each CSV in one pass, then let DuckDB read the temporary CSV. The builder removes it after conversion. |
+| `false` | Verify each gzip without writing a CSV, then let DuckDB decompress it again while reading it directly. This saves disk space at the cost of a second decompression pass. |
 
-The builder reads each remote ZIP directory, applies `ngd_excluded_stems` and
-saves the selected compressed CSVs as `*.ngd_member.gz` with a shared
-`ngd_members.json` manifest. Keep the same settings for separate download and
-extract steps. Extraction uses temporary CSVs even when `ngd_extract_to_disk`
-is false, so allow enough free disk space for the largest uncompressed CSV
-and Parquet output. Each CSV's ZIP CRC32 and full uncompressed byte count are
-checked during decompression. A download-only run leaves those checks pending.
+Both modes check the ZIP member CRC32 and full uncompressed size before DuckDB
+reads the data. A download-only run leaves these checks pending. The builder
+uses `rapidgzip` when available and Python's gzip reader otherwise for verification.
+Allow space for Parquet output and DuckDB spill files in both modes. The default
+also needs room for the largest uncompressed CSV (about 19 GB for the national
+supply). If space is insufficient, free space or select streaming and retry.
 
-Leave selective downloading off to retain the original ZIPs and verify the
-OS whole-file MD5 where supplied. The builder also falls back to full ZIPs
-if the server ignores byte ranges or a selected member does not use DEFLATE.
-ABP downloads always use the full-file path.
+To retain the original ZIPs and check the OS whole-file MD5 where supplied,
+set `os_downloads.selective_zip_members: false`. Selective downloads cannot
+verify that MD5. The builder falls back to full ZIPs if the server ignores
+byte ranges or a selected member does not use DEFLATE. ABP always uses full files.
 
 ### Work directories
 

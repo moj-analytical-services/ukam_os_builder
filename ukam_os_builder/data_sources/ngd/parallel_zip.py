@@ -71,10 +71,10 @@ def _write_gzip_member(archive_path: Path, info: zipfile.ZipInfo, gzip_path: Pat
         framed.write(struct.pack("<II", info.CRC, info.file_size & 0xFFFF_FFFF))
 
 
-def _run_rapidgzip(cmd: list[str], csv_path: Path, expected_size: int) -> None:
+def _run_rapidgzip(cmd: list[str], csv_path: Path | None, expected_size: int) -> None:
     process = subprocess.run(  # nosec B603
         cmd,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if csv_path is None else subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         check=False,
     )
@@ -86,8 +86,38 @@ def _run_rapidgzip(cmd: list[str], csv_path: Path, expected_size: int) -> None:
         raise zipfile.BadZipFile(
             stderr_text or f"rapidgzip exited with status {process.returncode}"
         )
-    if csv_path.stat().st_size != expected_size:
+    actual_size = csv_path.stat().st_size if csv_path is not None else int(process.stdout)
+    if actual_size != expected_size:
         raise zipfile.BadZipFile("Decompressed member size mismatch")
+
+
+def verify_gzip_member(
+    gzip_path: Path, expected_size: int, rapidgzip: str | None, *, decoder_threads: int
+) -> None:
+    """Verify CRC32 and the full byte count without writing an uncompressed CSV."""
+    if rapidgzip is None:
+        with gzip.open(gzip_path, "rb") as source:
+            size = 0
+            while block := source.read(_BLOCK_SIZE):
+                size += len(block)
+        if size != expected_size:
+            raise zipfile.BadZipFile("Decompressed member size mismatch")
+        return
+
+    # --count alone can skip decoding even with --verify. --test forces the CRC check.
+    _run_rapidgzip(
+        [
+            rapidgzip,
+            "--test",
+            "--verify",
+            "--count",
+            "--decoder-parallelism",
+            str(decoder_threads),
+            str(gzip_path.resolve()),
+        ],
+        None,
+        expected_size,
+    )
 
 
 def decode_gzip_member(

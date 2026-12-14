@@ -42,8 +42,8 @@ def _response(status, body=b"", **headers):
 
 @pytest.fixture
 def supply(temp_settings, monkeypatch):
-    temp_settings.os_downloads.selective_zip_members = True
-    temp_settings.os_downloads.download_parts = 4
+    assert temp_settings.os_downloads.selective_zip_members is True
+    assert temp_settings.os_downloads.download_parts == 4
     temp_settings.processing.ngd_excluded_stems = ["historicaddress"]
     archives = {BUILT: _archive(BUILT)}
     calls = []
@@ -106,6 +106,12 @@ def test_parallel_selected_ranges_and_parquet_equivalence(temp_settings, supply,
 
     selected = rows()
     assert len(selected) == 2
+    temp_settings.processing.ngd_extract_to_disk = False
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            extract, "_convert_ngd_via_disk", lambda *_: pytest.fail("unexpected staging")
+        )
+        assert rows() == selected
     temp_settings.os_downloads.selective_zip_members = False
     for stem in (BUILT, PREBUILD):
         (directory / f"{stem}.zip").write_bytes(archives[stem])
@@ -183,7 +189,12 @@ def test_bad_content_range_does_not_publish_partial_data(temp_settings, supply, 
 
 
 @pytest.mark.parametrize("serial", [False, True])
-def test_bad_crc_rejected_during_extraction(temp_settings, supply, monkeypatch, serial):
+@pytest.mark.parametrize("disk", [False, True])
+def test_bad_crc_rejected_during_extraction(temp_settings, supply, monkeypatch, serial, disk):
+    temp_settings.processing.ngd_extract_to_disk = disk
+    monkeypatch.setattr(
+        extract, "create_duckdb_connection", lambda *a, **kw: pytest.fail("unverified input")
+    )
     archives, _ = supply
     data = bytearray(archives[BUILT])
     # The CRC recorded by the remote central directory disagrees with the actual CSV.
@@ -209,7 +220,9 @@ def test_offline_reuse_and_stale_parquet(temp_settings, supply):
     assert parquet.read_bytes().startswith(b"PAR1")
 
 
-def test_full_size_checked_beyond_gzip_32bit_limit(temp_settings, supply, monkeypatch):
+@pytest.mark.parametrize("disk", [False, True])
+def test_full_size_checked_beyond_gzip_32bit_limit(temp_settings, supply, monkeypatch, disk):
+    temp_settings.processing.ngd_extract_to_disk = disk
     from types import SimpleNamespace
 
     monkeypatch.setattr(extract.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**35))
@@ -221,3 +234,41 @@ def test_full_size_checked_beyond_gzip_32bit_limit(temp_settings, supply, monkey
     manifest.write_text(json.dumps(data))
     with pytest.raises(zipfile.BadZipFile, match="size mismatch"):
         extract.run_extract_step(temp_settings)
+
+
+def test_disk_full_reports_streaming_option_without_retry(temp_settings, supply, monkeypatch):
+    import errno
+
+    os_hub.run_download_step(temp_settings)
+
+    def disk_full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(extract, "decode_gzip_member", disk_full)
+    with pytest.raises(OSError, match="processing.ngd_extract_to_disk: false"):
+        extract.run_extract_step(temp_settings)
+    assert not list(temp_settings.paths.extracted_dir.rglob("*.parquet"))
+
+
+def test_streaming_verifies_before_duckdb_and_skips_cached_output(
+    temp_settings, supply, monkeypatch
+):
+    temp_settings.processing.ngd_extract_to_disk = False
+    [path] = os_hub.run_download_step(temp_settings)
+    calls = []
+    verify = extract.verify_gzip_member
+    convert = extract.convert_csv_to_parquet
+
+    def verify_first(source, *args, **kwargs):
+        verify(source, *args, **kwargs)
+        calls.append(("verified", source))
+
+    def read_gzip(source, *args, **kwargs):
+        calls.append(("read", source))
+        return convert(source, *args, **kwargs)
+
+    monkeypatch.setattr(extract, "verify_gzip_member", verify_first)
+    monkeypatch.setattr(extract, "convert_csv_to_parquet", read_gzip)
+    [output] = extract.run_extract_step(temp_settings)
+    assert extract.run_extract_step(temp_settings) == [output]
+    assert calls == [("verified", path), ("read", path)]

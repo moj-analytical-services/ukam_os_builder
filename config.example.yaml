@@ -36,14 +36,14 @@ os_downloads:
   package_id: "18296"
   # Version ID (update this when new data is released)
   version_id: "118120"
-  # NGD only. Download canonical CSVs and verify CRC32 during temporary disk
+  # NGD only. Download canonical CSVs and verify CRC32 during
   # extraction. Skips whole-ZIP OS MD5 and does not retain original ZIP files.
-  selective_zip_members: false
+  selective_zip_members: true
   # Concurrent HTTP byte ranges shared across selected members, or per large
   # ZIP (>= 16 MiB with an OS checksum) in full-ZIP mode.
-  # 1 = sequential download (default); set to e.g. 8 or 16 for faster downloads.
+  # Use 1 for sequential downloads or 4 (default) for parallel downloads.
   # Falls back to whole files if ranges are ignored.
-  download_parts: 1
+  download_parts: 4
 
 # Full supply
 # os_downloads:
@@ -57,9 +57,9 @@ processing:
   # NGD source Parquets retain only fields used by canonical building.
   # Set true to keep every source column; use --force after changing this option.
   ngd_keep_all_columns: false
-  # Opt in to parallel NGD extraction to temporary CSVs and parallel CSV parsing.
-  # Enabling this will require substantially more temporary disk space (CSVs are cleaned up after conversion).
-  ngd_extract_to_disk: false
+  # Temporary CSVs speed up parallel extraction and are removed after conversion.
+  # Set false to verify each selected gzip and stream it directly into DuckDB.
+  ngd_extract_to_disk: true
   # Parquet compression settings
   parquet_compression: zstd
   parquet_compression_level: 9
