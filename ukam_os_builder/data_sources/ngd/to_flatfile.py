@@ -12,6 +12,8 @@ UK address matching. This includes:
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from time import perf_counter
 
@@ -24,6 +26,7 @@ from ukam_os_builder.data_sources.ngd.ngd_exclusions import (
     get_configured_ngd_excluded_stems,
     ngd_file_matches_excluded_stem,
 )
+from ukam_os_builder.os_builder.extract import _parse_duckdb_memory_limit_bytes
 from ukam_os_builder.os_builder.output import Writer, build_writer
 
 logger = logging.getLogger(__name__)
@@ -208,7 +211,10 @@ def _create_metadata_lookup_view(
                     *,
                     ROW_NUMBER() OVER (
                         PARTITION BY uprn
-                        ORDER BY source_priority
+                        ORDER BY source_priority, classificationcode NULLS LAST,
+                                 floorlevel NULLS LAST, parentuprn NULLS LAST,
+                                 rootuprn NULLS LAST, hierarchylevel NULLS LAST,
+                                 lowestfloorlevel NULLS LAST, highestfloorlevel NULLS LAST
                     ) AS rn
                 FROM core_data
             )
@@ -489,14 +495,14 @@ def _create_royal_mail_view(
     con.execute(sql)
 
 
-def _enrich_with_metadata(con: duckdb.DuckDBPyConnection) -> None:
-    """Enrich all_full_addresses with metadata from core files.
+def _enrich_with_metadata(con: duckdb.DuckDBPyConnection, union_sql: str) -> None:
+    """Enrich the union of source views with metadata from core files.
 
     Uses COALESCE to preserve existing values (from core files)
     and fill in NULLs (from altadd and Royal Mail files) via
     the uprn_metadata_lookup table.
     """
-    sql = """
+    sql = f"""
         CREATE OR REPLACE TABLE all_full_addresses_enriched AS
         SELECT
             a.uprn,
@@ -515,48 +521,19 @@ def _enrich_with_metadata(con: duckdb.DuckDBPyConnection) -> None:
             a.feature_type,
             a.address_status,
             a.build_status
-        FROM all_full_addresses a
+        FROM ({union_sql}) a
         LEFT JOIN uprn_metadata_lookup m ON a.uprn = m.uprn
         LEFT JOIN builtaddress_ltla_lookup b ON a.uprn = b.uprn;
     """
     con.execute(sql)
 
 
-def _create_custom_level_rows(con: duckdb.DuckDBPyConnection) -> None:
-    """Generate custom level-based address variants and insert into enriched table.
-
-    Parses the ``floorlevel`` column (VARCHAR) from the enriched address table,
-    maps integer floor levels to words (-1=BASEMENT … 6=SIXTH), and prepends the
-    word to the existing ``address_concat`` to create additional address variants.
-
-    These rows use ``feature_type='Custom Level'`` so they receive the lowest
-    dedup priority and never override official address data.
-    """
-    sql = """
-        INSERT INTO all_full_addresses_enriched (
-            uprn,
-            address_concat,
-            postcode,
-            filename,
-            classificationcode,
-            parentuprn,
-            rootuprn,
-            hierarchylevel,
-            floorlevel,
-            lowestfloorlevel,
-            highestfloorlevel,
-            lowertierlocalauthoritygsscode,
-            feature_type,
-            address_status,
-            build_status
-        )
+def _create_variants_view(con: duckdb.DuckDBPyConnection) -> None:
+    """Include floor-level variants without inserting them into the source table."""
+    con.execute("""
+        CREATE OR REPLACE TEMP VIEW address_variants AS
         WITH level_parsed AS (
-            SELECT
-                uprn, address_concat, postcode, filename,
-                classificationcode, parentuprn, rootuprn,
-                lowertierlocalauthoritygsscode,
-                hierarchylevel, floorlevel, lowestfloorlevel, highestfloorlevel,
-                address_status, build_status,
+            SELECT *,
                 CASE
                     WHEN split_part(floorlevel, ',', 1) ~ '^-?[0-9]+$'
                         THEN CAST(split_part(floorlevel, ',', 1) AS INTEGER)
@@ -584,26 +561,15 @@ def _create_custom_level_rows(con: duckdb.DuckDBPyConnection) -> None:
             FROM level_parsed
             WHERE level_int BETWEEN -1 AND 6
         )
-        SELECT
-            uprn,
+        SELECT * FROM all_full_addresses_enriched
+        UNION ALL
+        SELECT * EXCLUDE (level_int, level_word) REPLACE (
             TRIM(concat(level_word, ' ', address_concat)) AS address_concat,
-            postcode,
             'CUSTOM_LEVEL' AS filename,
-            classificationcode,
-            parentuprn,
-            rootuprn,
-            hierarchylevel,
-            floorlevel,
-            lowestfloorlevel,
-            highestfloorlevel,
-            lowertierlocalauthoritygsscode,
-            'Custom Level' AS feature_type,
-            address_status,
-            build_status
+            'Custom Level' AS feature_type
+        )
         FROM level_words
-        WHERE level_word IS NOT NULL;
-    """
-    con.execute(sql)
+    """)
 
 
 def _create_dedup_view(con: duckdb.DuckDBPyConnection) -> None:
@@ -651,9 +617,12 @@ def _create_dedup_view(con: duckdb.DuckDBPyConnection) -> None:
               ORDER BY
                 feature_type_rank,
                 address_status_rank,
-                build_status_rank
+                build_status_rank,
+                -- Resolve equal priorities independently of scan and worker order.
+                filename, classificationcode NULLS LAST, floorlevel NULLS LAST,
+                parentuprn NULLS LAST, postcode NULLS LAST, lowertierlocalauthoritygsscode NULLS LAST
             ) AS rn
-          FROM all_full_addresses_enriched
+          FROM address_variants
           WHERE feature_type NOT IN ('Non-Addressable Object')
         )
         SELECT
@@ -664,7 +633,7 @@ def _create_dedup_view(con: duckdb.DuckDBPyConnection) -> None:
           classificationcode,
           parentuprn,
           lowertierlocalauthoritygsscode,
-                    floorlevel
+          floorlevel
         FROM ranked
         WHERE rn = 1;
     """
@@ -681,7 +650,7 @@ def _hash_partition_predicate(num_chunks: int, chunk_index: int) -> str:
     Returns:
         SQL predicate string for the partition.
     """
-    return f"abs(hash(uprn)) % {num_chunks} = {chunk_index}"
+    return f"abs(hash(CAST(uprn AS BIGINT))) % {num_chunks} = {chunk_index}"
 
 
 def _ensure_uprn_column(con: duckdb.DuckDBPyConnection, parquet_paths: list[Path]) -> None:
@@ -776,113 +745,106 @@ def run_flatfile_step(settings: Settings, force: bool = False) -> list[Path | st
     return output_files
 
 
+def _prepare_addresses(
+    con: duckdb.DuckDBPyConnection, parquet_files: list[Path], uprn_predicate: str | None
+) -> None:
+    """Build the same address and ranking views for a partition or the whole supply."""
+    # Create metadata lookup view (for enriching Royal Mail and altadd records)
+    logger.debug("Creating metadata lookup view...")
+    _create_metadata_lookup_view(con, parquet_files, uprn_predicate)
+
+    created_views: list[str] = []
+
+    for path in parquet_files:
+        stem = path.stem.lower()
+        view_name = f"addr_{stem.replace('-', '_')}"
+
+        if stem in CORE_FEATURE_TYPE_BY_STEM:
+            logger.debug("Creating core feature view for %s", path.name)
+            _create_core_feature_view(
+                con, view_name, path, CORE_FEATURE_TYPE_BY_STEM[stem], uprn_predicate
+            )
+
+        elif stem in ALTADD_FEATURE_TYPE_BY_STEM:
+            feature_type = ALTADD_FEATURE_TYPE_BY_STEM[stem]
+            logger.debug("Creating alternate address view for %s", path.name)
+            _create_altadd_view(con, view_name, path, feature_type, uprn_predicate)
+
+        else:
+            logger.debug("Creating Royal Mail view for %s", path.name)
+            _create_royal_mail_view(con, view_name, path, uprn_predicate)
+        created_views.append(view_name)
+
+    logger.info("Created %d address views", len(created_views))
+
+    union_sql = "\nUNION ALL\n".join(f"SELECT * FROM {view}" for view in created_views)
+    _enrich_with_metadata(con, union_sql)
+    _create_variants_view(con)
+    _create_dedup_view(con)
+
+
+# The national build needs room for the enriched and deduplicated tables,
+# the ranking window and concurrent postcode sorts.
+SINGLE_PASS_MIN_MEMORY = 64 * 1024**3
+
+
+def _should_use_single_pass(con: duckdb.DuckDBPyConnection) -> bool:
+    limit = con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+    return (_parse_duckdb_memory_limit_bytes(limit) or 0) >= SINGLE_PASS_MIN_MEMORY
+
+
 def _write_flatfiles(
     settings: Settings,
     destination: Writer,
     con: duckdb.DuckDBPyConnection,
     parquet_files: list[Path],
 ) -> list[Path | str]:
-    num_chunks = settings.processing.num_chunks
+    processing = settings.processing
+    count = processing.num_chunks
+    order = "ORDER BY postcode, unique_id" if processing.sort_output_by_postcode else ""
 
-    # Export to parquet file(s)
-    output_files: list[Path | str] = []
-    total_count = 0
-
-    def process_chunk(chunk_index: int, chunk_total: int) -> tuple[Path | str, int]:
-        uprn_predicate = (
-            None if chunk_total <= 1 else _hash_partition_predicate(chunk_total, chunk_index)
+    def export(cursor: duckdb.DuckDBPyConnection, index: int, query: str) -> tuple[Path | str, int]:
+        path, rows = destination.write_query(
+            cursor,
+            f"{query} {order}",
+            index,
+            compression=processing.parquet_compression,
+            compression_level=processing.parquet_compression_level,
         )
-        if uprn_predicate:
-            logger.info("Applying chunk predicate: %s", uprn_predicate)
+        logger.info("Chunk %d/%d addresses after deduplication: %d", index + 1, count, rows)
+        return path, rows
 
-        # Create metadata lookup view (for enriching Royal Mail and altadd records)
-        logger.debug("Creating metadata lookup view...")
-        _create_metadata_lookup_view(con, parquet_files, uprn_predicate)
-
-        created_views: list[str] = []
-
-        for path in parquet_files:
-            stem = path.stem.lower()
-            view_name = f"addr_{stem.replace('-', '_')}"
-
-            if stem in CORE_FEATURE_TYPE_BY_STEM:
-                logger.debug("Creating core feature view for %s", path.name)
-                _create_core_feature_view(
-                    con, view_name, path, CORE_FEATURE_TYPE_BY_STEM[stem], uprn_predicate
-                )
-
-            elif stem in ALTADD_FEATURE_TYPE_BY_STEM:
-                feature_type = ALTADD_FEATURE_TYPE_BY_STEM[stem]
-                logger.debug("Creating alternate address view for %s", path.name)
-                _create_altadd_view(con, view_name, path, feature_type, uprn_predicate)
-
-            else:
-                logger.debug("Creating Royal Mail view for %s", path.name)
-                _create_royal_mail_view(con, view_name, path, uprn_predicate)
-            created_views.append(view_name)
-
-        logger.info("Created %d address views", len(created_views))
-
-        # Union all views into a single table
-        union_sql = " \nUNION ALL\n".join(f"SELECT * FROM {v}" for v in created_views)
-        logger.info("Creating union table of all addresses...")
+    if count > 1 and _should_use_single_pass(con):
+        logger.info("Building all %d chunks in one pass", count)
+        _prepare_addresses(con, parquet_files, None)
+        # Worker cursors can see ordinary tables but not the parent cursor's temporary views.
         con.execute(f"""
-            CREATE OR REPLACE TABLE all_full_addresses AS
-            {union_sql};
+            CREATE TABLE ranked_addresses AS
+            SELECT *, abs(hash(unique_id)) % {count} AS chunk_id
+            FROM all_full_addresses_dedup
         """)
+        con.execute("DROP TABLE all_full_addresses_enriched")
 
-        # Enrich with metadata from lookup table
-        logger.info("Enriching addresses with metadata from core files...")
-        _enrich_with_metadata(con)
+        def export_chunk(index: int) -> tuple[Path | str, int]:
+            query = f"SELECT * EXCLUDE (chunk_id) FROM ranked_addresses WHERE chunk_id = {index}"
+            if destination.is_remote:
+                return export(con, index, query)
+            with closing(con.cursor()) as cursor:
+                return export(cursor, index, query)
 
-        # Generate custom level variants
-        logger.info("Generating custom level address variants...")
-        _create_custom_level_rows(con)
-
-        # Create deduplicated view
-        logger.info("Creating deduplicated view...")
-        _create_dedup_view(con)
-
-        # Get count
-        count_result = con.execute("SELECT COUNT(*) FROM all_full_addresses_dedup").fetchone()
-        chunk_count = count_result[0] if count_result else 0
-        logger.info(
-            "Chunk %d/%d addresses after deduplication: %d",
-            chunk_index + 1,
-            chunk_total,
-            chunk_count,
-        )
-
-        # Export chunk
-        chunk_name = destination.chunk_name(chunk_index)
-
-        logger.info("Exporting chunk %d/%d: %s", chunk_index + 1, chunk_total, chunk_name)
-
-        order_clause = (
-            "ORDER BY postcode, unique_id" if settings.processing.sort_output_by_postcode else ""
-        )
-        output_path = destination.write_query(
-            con,
-            f"SELECT * FROM all_full_addresses_dedup {order_clause}",
-            chunk_index,
-            chunk_count,
-            compression=settings.processing.parquet_compression,
-            compression_level=settings.processing.parquet_compression_level,
-        )
-        return output_path, chunk_count
-
-    if num_chunks <= 1:
-        output_path, chunk_count = process_chunk(0, 1)
-        output_files.append(output_path)
-        total_count = chunk_count
+        # Cloud writers use the configured connection and record chunks in manifest order.
+        if destination.is_remote:
+            results = [export_chunk(i) for i in range(count)]
+        else:
+            with ThreadPoolExecutor(max_workers=min(count, 10)) as pool:
+                results = list(pool.map(export_chunk, range(count)))
     else:
-        logger.info("Splitting output into %d chunks...", num_chunks)
+        logger.info("Building %d chunk(s) individually", count)
+        results = []
+        for i in range(count):
+            predicate = _hash_partition_predicate(count, i) if count > 1 else None
+            _prepare_addresses(con, parquet_files, predicate)
+            results.append(export(con, i, "SELECT * FROM all_full_addresses_dedup"))
 
-        for i in range(num_chunks):
-            output_path, chunk_count = process_chunk(i, num_chunks)
-            output_files.append(output_path)
-            total_count += chunk_count
-
-    logger.info("Total addresses after deduplication: %d", total_count)
-
-    return output_files
+    logger.info("Total addresses after deduplication: %d", sum(rows for _, rows in results))
+    return [path for path, _ in results]
