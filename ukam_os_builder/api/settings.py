@@ -82,6 +82,7 @@ class OSDownloadSettings(StrictBaseModel):
     api_secret: SecretStr | None = None
     connect_timeout_seconds: int = 30
     read_timeout_seconds: int = 300
+    selective_zip_members: bool = Field(default=False, strict=True)
     download_parts: int = Field(
         default=DEFAULT_DOWNLOAD_PARTS, ge=1, le=MAX_DOWNLOAD_PARTS, strict=True
     )

@@ -385,6 +385,7 @@ os_downloads:
   version_id: "<your_version_id>"
   connect_timeout_seconds: 30
   read_timeout_seconds: 300
+  selective_zip_members: false
   download_parts: 1  # 1 = sequential; e.g. 8 or 16 for parallel byte-range downloads
 
 processing:
@@ -403,6 +404,27 @@ processing:
 `parquet_compression` and `parquet_compression_level` apply to intermediate and final Parquet files. Set `sort_output_by_postcode: true` to sort each final NGD chunk by postcode and `unique_id`; this can reduce file size but requires additional sorting work. This controls output order, not which record is kept when deduplication priorities tie.
 
 Set `ngd_extract_to_disk: true` for faster parallel NGD extraction via temporary CSVs (cleaned up automatically). This uses substantially more temporary disk space than the default streaming mode.
+
+### Selective NGD downloads
+
+To transfer only the CSVs used by the builder, set `selective_zip_members: true`
+under `os_downloads`. Set `download_parts: 8` or `16` to download in parallel.
+The limit (1–64) is shared across files. The default of 1 downloads ranges sequentially.
+
+The builder reads each remote ZIP directory, applies `ngd_excluded_stems` and
+saves the selected compressed CSVs as `*.ngd_member.gz` with a shared
+`ngd_members.json` manifest. Keep the same settings for separate download and
+extract steps. Extraction uses temporary CSVs even when `ngd_extract_to_disk`
+is false, so allow enough free disk space for the largest uncompressed CSV
+and Parquet output. Each CSV's ZIP CRC32 and full uncompressed byte count are
+checked during decompression. A download-only run leaves those checks pending.
+
+Leave selective downloading off to retain the original ZIPs and verify the
+OS whole-file MD5 where supplied. The builder also falls back to full ZIPs
+if the server ignores byte ranges or a selected member does not use DEFLATE.
+ABP downloads always use the full-file path.
+
+### Work directories
 
 With a local base, the tool creates these directories under `paths.work_dir`:
 

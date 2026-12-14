@@ -53,6 +53,7 @@ def _default_config() -> dict[str, object]:
             "package_id": "",
             "version_id": "",
             "download_parts": DEFAULT_DOWNLOAD_PARTS,
+            "selective_zip_members": False,
         },
         "processing": {
             "parquet_compression": "zstd",
@@ -207,7 +208,9 @@ def render_annotated_config(config: dict[str, object]) -> str:
         f'  package_id: "{os_downloads["package_id"]}"\n'
         "  # Version ID (update this when new data is released)\n"
         f'  version_id: "{os_downloads["version_id"]}"\n'
-        "  # Concurrent HTTP byte ranges per large ZIP (1 = sequential; e.g. 8 or 16 for faster downloads)\n"
+        "  # NGD only. Fetch selected CSVs and verify CRC32 during disk extraction instead of ZIP MD5.\n"
+        f"  selective_zip_members: {str(os_downloads.get('selective_zip_members', False)).lower()}\n"
+        "  # Concurrent HTTP byte ranges per ZIP or shared across selected members (1 = sequential).\n"
         f"  download_parts: {os_downloads.get('download_parts', DEFAULT_DOWNLOAD_PARTS)}\n\n"
         "# Processing options\n"
         "processing:\n"
