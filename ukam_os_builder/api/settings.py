@@ -69,7 +69,7 @@ class SourceSettings(StrictBaseModel):
     type: Literal["ngd", "abp"] = "ngd"
 
 
-DEFAULT_DOWNLOAD_PARTS = 1
+DEFAULT_DOWNLOAD_PARTS = 4
 MAX_DOWNLOAD_PARTS = 64
 
 
@@ -82,6 +82,7 @@ class OSDownloadSettings(StrictBaseModel):
     api_secret: SecretStr | None = None
     connect_timeout_seconds: int = 30
     read_timeout_seconds: int = 300
+    selective_zip_members: bool = Field(default=True, strict=True)
     download_parts: int = Field(
         default=DEFAULT_DOWNLOAD_PARTS, ge=1, le=MAX_DOWNLOAD_PARTS, strict=True
     )
@@ -121,7 +122,7 @@ class ProcessingSettings(StrictBaseModel):
     num_chunks: int = 10
     ngd_excluded_stems: list[str] = Field(default_factory=lambda: list(DEFAULT_NGD_EXCLUDED_STEMS))
     ngd_keep_all_columns: bool = False
-    ngd_extract_to_disk: bool = Field(default=False, strict=True)
+    ngd_extract_to_disk: bool = Field(default=True, strict=True)
     abp_excluded_logical_statuses: list[int] = Field(
         default_factory=lambda: list(DEFAULT_ABP_EXCLUDED_LOGICAL_STATUSES)
     )

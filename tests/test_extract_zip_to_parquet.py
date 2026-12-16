@@ -257,7 +257,7 @@ def test_ngd_converts_only_selected_zip_members(
     extract_to_disk: bool,
 ) -> None:
     settings = _settings(tmp_path)
-    assert settings.processing.ngd_extract_to_disk is False
+    assert settings.processing.ngd_extract_to_disk is True
     settings.processing.ngd_extract_to_disk = extract_to_disk
     _write_zip(
         settings.paths.downloads_dir / "add_gb_builtaddress.zip",
@@ -285,7 +285,7 @@ def test_ngd_converts_only_selected_zip_members(
         return original_open(archive, name, *args, **kwargs)
 
     def missing_rapidgzip() -> None:
-        assert extract_to_disk, "The default streaming mode should not look up rapidgzip"
+        assert extract_to_disk, "ZIP streaming mode should not look up rapidgzip"
 
     monkeypatch.setattr(extract, "find_rapidgzip", missing_rapidgzip)
     monkeypatch.setattr(extract, "_available_cpu_count", lambda: 8)
@@ -390,7 +390,9 @@ def test_ngd_disk_extraction_throttles_and_rejects_insufficient_scratch_space(
     monkeypatch.setattr(
         extract.shutil,
         "disk_usage",
-        lambda _: SimpleNamespace(total=single_member_estimate * 2, used=0, free=single_member_estimate + 100),
+        lambda _: SimpleNamespace(
+            total=single_member_estimate * 2, used=0, free=single_member_estimate + 100
+        ),
     )
     with caplog.at_level("INFO"):
         outputs = extract.run_extract_step(settings, force=True)
@@ -400,7 +402,9 @@ def test_ngd_disk_extraction_throttles_and_rejects_insufficient_scratch_space(
     monkeypatch.setattr(
         extract.shutil,
         "disk_usage",
-        lambda _: SimpleNamespace(total=single_member_estimate, used=single_member_estimate - 10, free=10),
+        lambda _: SimpleNamespace(
+            total=single_member_estimate, used=single_member_estimate - 10, free=10
+        ),
     )
     with pytest.raises(ValueError, match="ngd_extract_to_disk requires at least"):
         extract.run_extract_step(settings, force=True)
@@ -490,7 +494,14 @@ def test_ngd_uses_numeric_schema_and_preserves_other_columns_as_text(
     with duckdb.connect() as con:
         result = con.read_parquet(str(outputs[0]))
         assert [str(dtype) for dtype in result.types] == [
-            "BIGINT", "BIGINT", "BIGINT", "INTEGER", "DOUBLE", "DOUBLE", "VARCHAR", "VARCHAR"
+            "BIGINT",
+            "BIGINT",
+            "BIGINT",
+            "INTEGER",
+            "DOUBLE",
+            "DOUBLE",
+            "VARCHAR",
+            "VARCHAR",
         ]
         assert result.order("UPRN").fetchall() == [
             (123, 100, 100, 2, -1.0, 3.5, "00123", "00123"),
@@ -595,6 +606,7 @@ def test_ngd_falls_back_to_csv_extraction_when_zip_filesystem_fails(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     settings = _settings(tmp_path)
+    settings.processing.ngd_extract_to_disk = False
     _write_zip(
         settings.paths.downloads_dir / "add_gb_builtaddress.zip",
         {
@@ -624,6 +636,7 @@ def test_ngd_does_not_fallback_for_conversion_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _settings(tmp_path)
+    settings.processing.ngd_extract_to_disk = False
     _write_zip(
         settings.paths.downloads_dir / "add_gb_builtaddress.zip",
         {"add_gb_builtaddress.csv": "uprn,fulladdress\n1,One Street\n"},

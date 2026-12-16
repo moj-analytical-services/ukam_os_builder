@@ -123,7 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Concurrent HTTP byte ranges per large ZIP "
+            "Concurrent HTTP byte ranges across selected members or per large ZIP "
             f"(1 = sequential, max {MAX_DOWNLOAD_PARTS}; e.g. 8 or 16)."
         ),
     )
@@ -132,8 +132,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Opt in to parallel NGD extraction via temporary CSVs on local disk "
-            "(uses substantially more scratch space; default: false)."
+            "Use temporary CSVs for parallel NGD extraction (default). "
+            "Use --no-ngd-extract-to-disk to conserve disk space."
         ),
     )
     return parser

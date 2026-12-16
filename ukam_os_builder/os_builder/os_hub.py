@@ -4,11 +4,12 @@ import hashlib
 import logging
 import os
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import requests
@@ -202,9 +203,24 @@ def _download_range(
     timeout: tuple[int, int],
     stop: Event,
 ) -> None:
-    offset = start
-    with requests.Session() as session, part_path.open("r+b") as output:
+    with part_path.open("r+b") as output:
         output.seek(start)
+        _stream_range(url, output, start, end, total_size, timeout, stop)
+
+
+def _stream_range(
+    url: str,
+    output: BinaryIO,
+    start: int,
+    end: int,
+    total_size: int,
+    timeout: tuple[int, int],
+    stop: Event,
+    refresh: Callable[[str], str] | None = None,
+) -> None:
+    """Write a validated remote range at the current output position, resuming on retry."""
+    offset = start
+    with requests.Session() as session:
         for attempt in range(RANGE_ATTEMPTS):
             if stop.is_set():
                 return
@@ -214,6 +230,9 @@ def _download_range(
                     status = response.status_code
                     if status == 200:
                         raise _RangesUnsupported
+                    if status in {401, 403} and refresh is not None:
+                        url = refresh(url)
+                        raise _RetryableRangeError(f"HTTP {status} (refreshed redirect)")
                     if status in {429, 500, 502, 503, 504}:
                         raise _RetryableRangeError(f"HTTP {status}")
                     if status != 206:
@@ -403,11 +422,22 @@ def download_file(
 
 
 def _use_existing_archives_or_raise(
-    downloads_dir: Path,
+    settings: Any,
     reason: str,
     original_exc: Exception,
 ) -> list[Path]:
     """Fall back to existing local archives, or re-raise with a helpful message."""
+    downloads_dir = settings.paths.downloads_dir
+    if (
+        getattr(settings.os_downloads, "selective_zip_members", False)
+        and settings.source.type == "ngd"
+    ):
+        from ukam_os_builder.os_builder.selective_download import selected_members
+
+        cached = selected_members(settings)
+        if cached:
+            logger.warning("%s. Reusing cached NGD members without contacting OS.", reason)
+            return [downloads_dir / member.filename for member in cached]
     existing_archives = _find_existing_download_archives(downloads_dir)
     if existing_archives:
         logger.warning(
@@ -439,7 +469,7 @@ def run_download_step(
         if list_only:
             raise
         return _use_existing_archives_or_raise(
-            downloads_dir,
+            settings,
             reason="No API key found",
             original_exc=exc,
         )
@@ -451,7 +481,7 @@ def run_download_step(
         if list_only:
             raise
         return _use_existing_archives_or_raise(
-            downloads_dir,
+            settings,
             reason=f"Could not reach OS Data Hub ({exc.__class__.__name__})",
             original_exc=exc,
         )
@@ -475,8 +505,28 @@ def run_download_step(
     )
     parts = getattr(settings.os_downloads, "download_parts", DEFAULT_DOWNLOAD_PARTS)
 
-    session = requests.Session()
     downloaded: list[Path] = []
+    if (
+        getattr(settings.os_downloads, "selective_zip_members", False)
+        and settings.source.type == "ngd"
+    ):
+        from ukam_os_builder.os_builder.selective_download import download_members, manifest_path
+
+        archives = [
+            item
+            for item in items
+            if item.filename.lower().endswith(".zip")
+            and not _should_skip_ngd_download(item.filename, settings)
+        ]
+        try:
+            downloaded = download_members(settings, archives, api_key, force=force)
+        except _RangesUnsupported:
+            logger.info("Selective download unavailable, falling back to full ZIPs.")
+            manifest_path(settings).unlink(missing_ok=True)
+        else:
+            items = [item for item in items if not item.filename.lower().endswith(".zip")]
+
+    session = requests.Session()
     try:
         for item in items:
             if not item.url:

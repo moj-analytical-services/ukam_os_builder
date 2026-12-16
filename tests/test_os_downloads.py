@@ -39,17 +39,18 @@ def _range_response(requested: str) -> requests.Response:
     )
 
 
-@pytest.mark.parametrize("download_parts", [None, 4], ids=["default", "opted-in"])
+@pytest.mark.parametrize("download_parts", [None, 1], ids=["default", "sequential"])
 def test_download_step_honours_download_parts_config(
     temp_settings: Settings, monkeypatch: pytest.MonkeyPatch, download_parts: int | None
 ) -> None:
     options = f"  download_parts: {download_parts}\n" if download_parts is not None else ""
     temp_settings.config_path.write_text(
-        'os_downloads:\n  package_id: "1"\n  version_id: "2"\n' + options
+        'os_downloads:\n  package_id: "1"\n  version_id: "2"\n  selective_zip_members: false\n'
+        + options
     )
     monkeypatch.setenv("OS_PROJECT_API_KEY", "test-key")
     settings = load_settings(temp_settings.config_path, load_env=False)
-    expected_parts = download_parts or 1
+    expected_parts = download_parts or 4
     assert settings.os_downloads.download_parts == expected_parts
     filename = "add_isl_builtaddress.zip"
     metadata = {

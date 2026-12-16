@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import re
@@ -22,7 +23,9 @@ from ukam_os_builder.data_sources.ngd.ngd_exclusions import (
 from ukam_os_builder.data_sources.ngd.parallel_zip import (
     DECODER_THREADS,
     copy_zip_member,
+    decode_gzip_member,
     find_rapidgzip,
+    verify_gzip_member,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,7 @@ class _ZipCsvMember:
     uncompressed_size: int = 0
     compressed_size: int = 0
     compress_type: int = zipfile.ZIP_STORED
+    preframed: bool = False
 
 
 @dataclass(frozen=True)
@@ -488,7 +492,7 @@ def _share_duckdb_memory_limit(con: duckdb.DuckDBPyConnection, workers: int) -> 
 def _estimate_member_scratch_bytes(member: _ZipCsvMember, *, use_rapidgzip: bool) -> int:
     gzip_copy = (
         member.compressed_size
-        if (use_rapidgzip and member.compress_type == zipfile.ZIP_DEFLATED)
+        if (use_rapidgzip and not member.preframed and member.compress_type == zipfile.ZIP_DEFLATED)
         else 0
     )
     parquet_and_spill_headroom = member.uncompressed_size // 4
@@ -515,7 +519,7 @@ def _plan_disk_extraction(
         raise ValueError(
             f"ngd_extract_to_disk requires at least ~{largest_needed:,} free bytes in "
             f"{scratch_dir} ({free_bytes:,} available). "
-            "Free local disk space or set processing.ngd_extract_to_disk: false to stream from ZIPs."
+            "Free local disk space or set processing.ngd_extract_to_disk: false to stream without temporary CSVs."
         )
 
     while workers > 1:
@@ -556,14 +560,23 @@ def _convert_member_via_temp_csv(
     with tempfile.TemporaryDirectory(prefix="tmp_ngd_extract_", dir=scratch_root) as temporary_dir:
         scratch = Path(temporary_dir)
         csv_path = scratch / "source.csv"
-        copy_zip_member(
-            archive_path,
-            member.name,
-            csv_path,
-            rapidgzip,
-            scratch=scratch,
-            decoder_threads=decoder_threads,
-        )
+        if member.preframed:
+            decode_gzip_member(
+                archive_path,
+                member.uncompressed_size,
+                csv_path,
+                rapidgzip,
+                decoder_threads=decoder_threads,
+            )
+        else:
+            copy_zip_member(
+                archive_path,
+                member.name,
+                csv_path,
+                rapidgzip,
+                scratch=scratch,
+                decoder_threads=decoder_threads,
+            )
 
         config: dict[str, object] = {"temp_directory": str(scratch / "spill")}
         if duckdb_threads is not None:
@@ -644,6 +657,14 @@ def _convert_ngd_via_disk(
         try:
             for future in as_completed(futures):
                 future.result()
+        except OSError as exc:
+            if exc.errno not in {errno.ENOSPC, errno.EDQUOT}:
+                raise
+            raise OSError(
+                exc.errno,
+                f"Insufficient space in {settings.paths.extracted_dir} during NGD extraction. "
+                "Free disk space or set processing.ngd_extract_to_disk: false to avoid temporary CSVs.",
+            ) from exc
         finally:
             for future in futures:
                 future.cancel()
@@ -747,6 +768,50 @@ def run_extract_step(
 
     # Ensure directories exist
     extracted_dir.mkdir(parents=True, exist_ok=True)
+
+    if (
+        convert_to_parquet
+        and settings.source.type.lower() == "ngd"
+        and getattr(settings.os_downloads, "selective_zip_members", False)
+    ):
+        from ukam_os_builder.os_builder.selective_download import selected_members
+
+        selection = selected_members(settings)
+        if selection:
+            jobs = []
+            for entry in selection:
+                path = downloads_dir / entry.filename
+                member = _ZipCsvMember(
+                    name=entry.name,
+                    uri=path.as_posix(),
+                    output_path=extracted_dir / "parquet" / f"{Path(entry.name).stem}.parquet",
+                    uncompressed_size=entry.size,
+                    compressed_size=entry.compressed,
+                    compress_type=zipfile.ZIP_DEFLATED,
+                    preframed=True,
+                )
+                if (
+                    member.output_path.exists()
+                    and path.stat().st_mtime_ns >= member.output_path.stat().st_mtime_ns
+                ):
+                    # A new supply may use the same filenames as an earlier extraction.
+                    force = True
+                jobs.append((path, [member]))
+            if settings.processing.ngd_extract_to_disk:
+                return _convert_ngd_via_disk(jobs, settings, force)
+
+            rapidgzip = find_rapidgzip()
+            threads = _available_cpu_count()
+            outputs = []
+            for path, (member,) in jobs:
+                if force or not member.output_path.exists():
+                    logger.info("Verifying %s before streaming to Parquet", path.name)
+                    verify_gzip_member(
+                        path, member.uncompressed_size, rapidgzip, decoder_threads=threads
+                    )
+                    convert_csv_to_parquet(path, member.output_path, force=force, settings=settings)
+                outputs.append(member.output_path)
+            return outputs
 
     # Find downloaded zips
     zip_files = find_downloaded_zips(downloads_dir)

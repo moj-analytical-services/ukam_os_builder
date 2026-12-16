@@ -53,13 +53,14 @@ def _default_config() -> dict[str, object]:
             "package_id": "",
             "version_id": "",
             "download_parts": DEFAULT_DOWNLOAD_PARTS,
+            "selective_zip_members": True,
         },
         "processing": {
             "parquet_compression": "zstd",
             "parquet_compression_level": 9,
             "sort_output_by_postcode": True,
             "num_chunks": 10,
-            "ngd_extract_to_disk": False,
+            "ngd_extract_to_disk": True,
             "ngd_excluded_stems": list(DEFAULT_NGD_EXCLUDED_STEMS),
             "abp_excluded_logical_statuses": list(DEFAULT_ABP_EXCLUDED_LOGICAL_STATUSES),
         },
@@ -207,12 +208,14 @@ def render_annotated_config(config: dict[str, object]) -> str:
         f'  package_id: "{os_downloads["package_id"]}"\n'
         "  # Version ID (update this when new data is released)\n"
         f'  version_id: "{os_downloads["version_id"]}"\n'
-        "  # Concurrent HTTP byte ranges per large ZIP (1 = sequential; e.g. 8 or 16 for faster downloads)\n"
+        "  # NGD only. Fetch selected CSVs and verify CRC32 during extraction instead of ZIP MD5.\n"
+        f"  selective_zip_members: {str(os_downloads.get('selective_zip_members', True)).lower()}\n"
+        "  # Concurrent HTTP byte ranges per ZIP or shared across selected members (1 = sequential).\n"
         f"  download_parts: {os_downloads.get('download_parts', DEFAULT_DOWNLOAD_PARTS)}\n\n"
         "# Processing options\n"
         "processing:\n"
-        "  # Opt in to parallel NGD extraction to temporary CSVs (enabling this will require substantially more temporary disk space)\n"
-        f"  ngd_extract_to_disk: {str(processing.get('ngd_extract_to_disk', False)).lower()}\n"
+        "  # Set false to stream NGD data without temporary CSVs when disk space is limited.\n"
+        f"  ngd_extract_to_disk: {str(processing.get('ngd_extract_to_disk', True)).lower()}\n"
         "  # Parquet compression codec for intermediate/final files\n"
         f"  parquet_compression: {processing['parquet_compression']}\n"
         "  # Compression level (higher usually means smaller files but slower writes)\n"
