@@ -231,7 +231,6 @@ def _copy_csv_source_to_parquet(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = _temporary_output_path(output_path)
-    compression, compression_level = _processing_parquet_options(settings)
     # ZipExtFile is a sequential decompressor; concurrent CSV reads can corrupt
     # its shared stream. Keep the Parquet writer and ordinary CSV reads parallel.
     reader_options = ", parallel=false" if csv_source.startswith("zip://") else ""
@@ -247,6 +246,11 @@ def _copy_csv_source_to_parquet(
             SOURCE_COLUMNS_BY_STEM,
             SOURCE_NUMERIC_TYPES,
         )
+
+        # These Parquets are staging files. The flatfile writer handles final
+        # ordering and compression on a separate connection.
+        compression_sql = "COMPRESSION 'snappy'"
+        con.execute("SET preserve_insertion_order = false")
 
         source_schema = con.execute(
             f"DESCRIBE SELECT * FROM read_csv_auto(?, header=true, all_varchar=true, "
@@ -268,6 +272,10 @@ def _copy_csv_source_to_parquet(
                 projection = "COLUMNS('(?i)^(" + "|".join(columns) + ")$')"
     else:
         reader_options += ", sample_size=1000000"
+        compression, compression_level = _processing_parquet_options(settings)
+        compression_sql = f"COMPRESSION '{_sql_string(compression)}'"
+        if compression.lower() == "zstd":
+            compression_sql += f", COMPRESSION_LEVEL {compression_level}"
 
     logger.debug("Converting %s -> %s", csv_source, output_path.name)
 
@@ -278,8 +286,7 @@ def _copy_csv_source_to_parquet(
                 SELECT {projection} FROM read_csv_auto(?{reader_options})
             ) TO '{_sql_string(temporary_path.as_posix())}' (
                 FORMAT 'PARQUET',
-                COMPRESSION '{_sql_string(compression)}',
-                COMPRESSION_LEVEL {compression_level}
+                {compression_sql}
             );
             """,
             parameters,
