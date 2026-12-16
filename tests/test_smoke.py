@@ -261,3 +261,89 @@ def test_deduplication(temp_settings: Settings) -> None:
 
     assert len(result) == 0, f"Should have no duplicate UPRN+address: {result}"
     con.close()
+
+
+@pytest.mark.parametrize("limit,expected", [("16GiB", False), ("64GiB", True), ("80GiB", True)])
+def test_single_pass_uses_effective_memory_limit(limit, expected):
+    from ukam_os_builder.data_sources.ngd.to_flatfile import _should_use_single_pass
+
+    with duckdb.connect(config={"memory_limit": limit}) as con:
+        assert _should_use_single_pass(con) is expected
+
+
+@pytest.mark.parametrize("sort", [False, True])
+def test_flatfile_modes_match_by_chunk(temp_settings, monkeypatch, sort):
+    from ukam_os_builder.data_sources.ngd import to_flatfile as flatfile
+
+    _prepare_test_parquet(temp_settings)
+    temp_settings.processing.num_chunks = 4
+    temp_settings.processing.sort_output_by_postcode = sort
+    prepare = flatfile._prepare_addresses
+    calls = []
+
+    def track(*args):
+        calls.append(args[-1])
+        return prepare(*args)
+
+    monkeypatch.setattr(flatfile, "_prepare_addresses", track)
+
+    def build(single_pass):
+        monkeypatch.setattr(flatfile, "_should_use_single_pass", lambda _: single_pass)
+        paths = run_flatfile_step(temp_settings, force=True)
+        assert paths == sorted(paths)
+        assert len(paths) == 4
+        chunks = []
+        with duckdb.connect() as con:
+            for path in paths:
+                relation = con.read_parquet(str(path))
+                assert "chunk_id" not in relation.columns
+                if sort:
+                    keys = relation.project("postcode, unique_id").fetchall()
+                    assert keys == sorted(keys, key=lambda r: (r[0] is None, r[0], r[1]))
+                chunks.append(relation.order("unique_id, address_concat").fetchall())
+        return chunks
+
+    expected = build(False)
+    assert len(calls) == 4
+    calls.clear()
+    assert build(True) == expected
+    assert calls == [None]
+
+
+def test_equal_priority_postcodes_and_empty_cloud_chunks(temp_settings, monkeypatch):
+    from ukam_os_builder.data_sources.ngd import to_flatfile as flatfile
+    from ukam_os_builder.os_builder.output import LocalWriter
+
+    # Exercise the cloud writer contract without a network connection.
+    class RemoteRecorder(LocalWriter):
+        is_remote = True
+
+        def record_chunk(self, chunk_index, rows):
+            recorded.append((chunk_index, rows))
+
+    settings = temp_settings
+    settings.processing.num_chunks = 3
+    dest = RemoteRecorder(settings, "ngd")
+    monkeypatch.setattr(flatfile, "build_writer", lambda *_: dest)
+    source = settings.paths.extracted_dir / "parquet/add_gb_royalmailaddress.parquet"
+    for single_pass in (True, False):
+        monkeypatch.setattr(flatfile, "_should_use_single_pass", lambda _, mode=single_pass: mode)
+        recorded = []
+        with duckdb.connect() as con:
+            ordering = "asc" if single_pass else "desc"
+            columns = flatfile.ROYAL_MAIL_SOURCE_COLUMNS
+            fields = [
+                f"NULL::VARCHAR AS {c}"
+                for c in columns
+                if c not in {"uprn", "postcode", "thoroughfare", "matchedaddressfeaturetype"}
+            ]
+            con.execute(f"""COPY (
+                SELECT 42::BIGINT AS uprn, 'Example Road' AS thoroughfare,
+                    'Built Address' AS matchedaddressfeaturetype, postcode, {", ".join(fields)}
+                FROM (VALUES ('ZZ1 1ZZ'), ('AA1 1AA'), (NULL)) AS t(postcode)
+                ORDER BY postcode {ordering}
+            ) TO '{source.as_posix()}' (FORMAT PARQUET)""")
+            paths = run_flatfile_step(settings, force=True)
+            rows = [con.read_parquet(str(path)).fetchall() for path in paths]
+            assert recorded == [(i, len(chunk)) for i, chunk in enumerate(rows)]
+            assert [row[2] for chunk in rows for row in chunk] == ["AA1 1AA"]

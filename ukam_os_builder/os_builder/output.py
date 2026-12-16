@@ -122,20 +122,21 @@ class Writer(ABC):
         connection: duckdb.DuckDBPyConnection,
         query: str,
         chunk_index: int,
-        rows: int,
         *,
         compression: str,
         compression_level: int,
-    ) -> Path | str:
+    ) -> tuple[Path | str, int]:
         target = self.target(self.chunk_name(chunk_index))
         if isinstance(target, Path) and target.exists():
             target.unlink()
-        connection.execute(
+        # COPY returns the number written, including zero for an empty chunk.
+        result = connection.execute(
             f"COPY ({query}) TO '{_sql_string(str(target))}' (FORMAT PARQUET, "
             f"COMPRESSION '{_sql_string(compression)}', COMPRESSION_LEVEL {compression_level})"
         )
+        [(rows,)] = result.fetchall()
         self.record_chunk(chunk_index, rows)
-        return target
+        return target, rows
 
     def write_relation(
         self, relation: duckdb.DuckDBPyRelation, chunk_index: int, rows: int

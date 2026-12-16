@@ -184,7 +184,9 @@ Final outputs are parquet files under `<paths.work_dir>/output`, unless `paths.o
 - Single chunk: `ngd_for_uk_address_matcher.chunk_001_of_001.parquet`
 - Multi-chunk: `ngd_for_uk_address_matcher.chunk_001_of_00N.parquet`, `...chunk_00N_of_00N.parquet`
 
-Chunking reduces memory use by processing UPRNs in batches. The default is `num_chunks: 10`, and the union of all chunk files equals the single-chunk output. Increase `num_chunks` for very large canonical files or machines with limited RAM; set it to `1` only when a single output file is explicitly required.
+NGD produces ten chunks by default. When DuckDB's effective memory limit is at least 64 GiB and you request multiple chunks, the builder prepares and deduplicates the addresses once. It writes up to ten local chunks concurrently. Cloud writes remain sequential.
+
+On smaller memory budgets the builder processes one UPRN partition at a time. Increase `num_chunks` to reduce memory per partition or set it to 1 for a single file. Both approaches group the same UPRNs together.
 
 ### Cloud output (NGD and ABP)
 
@@ -220,7 +222,7 @@ Final outputs are parquet files in `paths.output_dir`:
 - Single chunk: `ngd_for_uk_address_matcher.chunk_001_of_001.parquet`
 - Multi-chunk: `ngd_for_uk_address_matcher.chunk_001_of_00N.parquet`, `...chunk_00N_of_00N.parquet`
 
-Chunking reduces memory use by processing UPRNs in batches. The default is `num_chunks: 10`, and the union of all chunk files equals the single-chunk output. Increase `num_chunks` for very large canonical files or machines with limited RAM; set it to `1` only when a single output file is explicitly required.
+`num_chunks` defaults to 10. Combining all chunks gives the same records as a single file.
 
 Each file contains:
 
@@ -343,6 +345,8 @@ When the same UPRN and address combination appears in multiple sources, records 
 3. Prebuild
 4. Historic
 5. Demolished
+
+If these priorities tie, the builder compares filename, classification code, floor level, parent UPRN, postcode and local authority code in that order, with missing values last. This makes the result independent of input row order. For example, when only the postcode differs, the alphabetically first non-null postcode wins.
 
 
 ## OS Downloads API
