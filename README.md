@@ -161,21 +161,15 @@ ukam-os-build --config config.yaml
 ## Pipeline stages
 
 1. `download` - fetch package metadata and zip files from OS Data Hub.
-2. `extract` - convert NGD CSV members directly from downloaded zip files to parquet; ABP archives are extracted to CSV for the split step.
+2. `extract` - convert downloaded NGD CSV members (or full ZIPs) to parquet (see [NGD download and extraction](#ngd-download-and-extraction)); ABP archives are extracted to CSV because its `split` stage consumes raw CSV records.
 3. `split` - ABP only: split raw records and write only parquet staging files used by flatfile generation (`street_descriptor`, `blpu`, `lpi`, `delivery_point`, `organisation`, `classification`).
 4. `flatfile` - transform and deduplicate into final output parquet file(s).
 
-All stages are idempotent. Use `--overwrite` to regenerate outputs (`--force` is accepted as a backward-compatible alias).
-
-### Extraction behavior
-
-NGD extraction uses temporary CSVs by default. Set `processing.ngd_extract_to_disk: false` to conserve disk space. To process existing downloads offline, including full ZIPs, run the extract step separately.
+All stages are idempotent. Use `--overwrite` to regenerate outputs (`--force` is accepted as a backward-compatible alias). To process existing downloads offline, including full ZIPs, run the `extract` stage separately:
 
 ```bash
 ukam-os-build --config config.yaml --step extract
 ```
-
-ABP continues to materialise CSV files because its `split` stage consumes raw CSV records.
 
 ## Output
 
